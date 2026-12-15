@@ -1,28 +1,30 @@
 # AGENTS.md
 
-# Kraken LLM - AI Engineering Assistant
+# Kraken LLM — AI Engineering Assistant
 
 ## 1. Project Overview
 
-Kraken LLM is a lightweight, multi-provider AI engineering assistant written in Go.
+Kraken LLM is a lightweight, extensible AI engineering assistant written in Go.
 
-It provides a unified CLI for interacting with different LLM providers through their official APIs.
+It provides a unified CLI for interacting with multiple LLM providers through their official APIs and supports MCP (Model Context Protocol) for external tools and data sources.
 
-The project aims to make AI models easy to access, easy to switch, and practical for everyday engineering tasks.
+The project aims to provide a practical AI assistant for software development, technical writing, project analysis, and infrastructure troubleshooting.
 
 Primary use cases:
 
+- Multi-provider LLM invocation.
 - Technical discussions and knowledge exploration.
-- Go development and code generation.
+- Go code generation and development.
 - Code explanation and code review.
 - Technical article writing and proofreading.
 - Project source code analysis.
 - Linux troubleshooting.
 - Kubernetes troubleshooting.
 - GPU and AI infrastructure troubleshooting.
-- Log analysis and root cause investigation.
+- MCP-based external tool integration.
+- Agent-based engineering workflows.
 
-Kraken LLM is designed as a personal engineering assistant, not an LLM gateway or model hosting platform.
+Kraken LLM is a personal AI engineering assistant, not an LLM gateway or model hosting platform.
 
 ## 2. Core Design Principles
 
@@ -34,32 +36,32 @@ Kraken LLM is designed as a personal engineering assistant, not an LLM gateway o
 - Avoid over-engineering.
 - Prefer the Go standard library whenever practical.
 - Keep third-party dependencies minimal.
-- Do not introduce complex frameworks without a concrete requirement.
-
-Every architectural decision should solve an actual user requirement.
+- Introduce dependencies only when they provide clear value.
 
 ### 2.2 Direct Provider API Access
 
-Kraken LLM communicates directly with model providers.
+Kraken LLM communicates directly with officially supported provider APIs.
 
 Supported integration methods:
 
 - Official provider APIs.
 - Official provider SDKs.
-- Documented OpenAI-compatible APIs explicitly supported by providers.
-- Other officially authorized API interfaces.
+- Documented and explicitly authorized provider API endpoints.
+- Officially supported OpenAI-compatible APIs.
 
-Do not introduce third-party model aggregation or proxy services.
+Do not introduce unauthorized third-party model aggregation or proxy services.
 
 Do not depend on:
 
 - OpenRouter.
-- LiteLLM.
-- Third-party model gateways.
+- LiteLLM as an external model gateway.
 - Undocumented internal IDE APIs.
-- Reverse-engineered authentication or API endpoints.
+- Reverse-engineered authentication.
+- Browser Cookie reuse.
+- Subscription credential sharing.
+- Simulated web application login.
 
-Each provider is responsible for its own authentication, request construction, response parsing, streaming and error handling.
+Do not use personal subscription credentials or IDE OAuth credentials as a substitute for official API authorization.
 
 ### 2.3 Provider Independence
 
@@ -70,8 +72,6 @@ Users should be able to switch models without changing application code.
 Provider-specific implementations must remain isolated.
 
 Business logic should depend on small, stable interfaces.
-
-Do not force different provider protocols into an unnecessarily complicated common abstraction.
 
 ### 2.4 Token Efficiency
 
@@ -86,7 +86,7 @@ Prioritize:
 - Token usage tracking.
 - Avoiding repeated file reads and redundant requests.
 - Controlling output length.
-- Avoiding unnecessary agent loops.
+- Avoiding unnecessary Agent loops.
 
 Do not sacrifice answer quality simply to minimize token usage.
 
@@ -94,7 +94,7 @@ Do not sacrifice answer quality simply to minimize token usage.
 
 Primary language:
 
-- Go
+- Go.
 
 Recommended components:
 
@@ -104,10 +104,11 @@ Recommended components:
 - context for cancellation and timeouts.
 - YAML library for configuration.
 - Cobra for CLI management when useful.
+- An established Go MCP SDK implementing the official MCP protocol.
 
 Use official provider SDKs when they materially simplify integration.
 
-Avoid introducing dependencies without a clear benefit.
+Avoid unnecessary dependencies.
 
 ## 4. Project Structure
 
@@ -131,7 +132,18 @@ kraken-llm/
 │   ├── context/
 │   ├── prompt/
 │   ├── workspace/
-│   └── usage/
+│   ├── usage/
+│   ├── mcp/
+│   │   ├── client.go
+│   │   ├── manager.go
+│   │   ├── discovery.go
+│   │   ├── tools.go
+│   │   └── transport/
+│   └── agent/
+│       ├── runtime.go
+│       ├── loop.go
+│       ├── executor.go
+│       └── policy.go
 ├── prompts/
 │   ├── coding/
 │   ├── writing/
@@ -153,11 +165,13 @@ Package responsibilities:
 - internal/config: Configuration loading and validation.
 - internal/provider: Provider interfaces and registration.
 - internal/model: Model selection and model metadata.
-- internal/session: Conversation history and session persistence.
+- internal/session: Conversation history and persistence.
 - internal/context: Context assembly and management.
 - internal/prompt: System prompts and task templates.
 - internal/workspace: Project and file access.
 - internal/usage: Token and request usage statistics.
+- internal/mcp: MCP Client lifecycle, connections, discovery and tool invocation.
+- internal/agent: Agent execution loop, tool orchestration and policies.
 
 Do not create additional packages without a concrete requirement.
 
@@ -171,6 +185,7 @@ The provider interface should support:
 - Streaming generation.
 - Model identification.
 - Usage information when available.
+- Tool/function calling when supported.
 
 Conceptual interface:
 
@@ -197,8 +212,10 @@ Requirements:
 - Support provider-specific authentication.
 - Support provider-specific API endpoints.
 - Support configurable request timeouts.
+- Normalize tool calls into a shared internal representation.
+- Preserve provider-specific metadata when required.
 
-Avoid building a complicated plugin framework.
+Do not build a complicated plugin framework.
 
 ## 6. Model Management
 
@@ -212,6 +229,7 @@ Users should be able to:
 - Switch models per request.
 - Associate models with providers.
 - Configure model-specific parameters.
+- Identify tool-calling and streaming capabilities.
 
 Example:
 
@@ -242,11 +260,21 @@ Initial target models:
 - gemini-2.5-flash
 - gemini-2.5-flash-lite
 
-Use Google's documented Gemini API.
+Use Google's documented Gemini Developer API.
 
-Keep model names configurable.
+Requirements:
 
-Handle model unavailability and provider API errors gracefully.
+- Use API Key or another officially supported API authentication method.
+- Keep API credentials separate from Google consumer account login.
+- Do not reuse Gemini web application Cookies.
+- Do not simulate Gemini web application login.
+- Do not reuse Gemini Code Assist subscription credentials.
+- Handle API quota and account restrictions.
+- Handle model unavailability gracefully.
+
+The application must not assume that Gemini Apps access and Gemini Developer API access share the same account status or service entitlement.
+
+Model names and API configuration must remain configurable.
 
 ### 7.2 OpenAI
 
@@ -266,18 +294,227 @@ Trae and similar services must only be integrated through official developer API
 
 Do not reverse-engineer private IDE endpoints or simulate undocumented subscription authentication.
 
-## 8. CLI Design
+## 8. MCP Architecture
+
+MCP (Model Context Protocol) is the standard integration mechanism for external tools and data sources.
+
+Kraken LLM acts as an MCP Client.
+
+MCP Servers provide independent capabilities.
+
+The application should support:
+
+- MCP Server configuration.
+- MCP Server connection management.
+- Tool discovery.
+- Tool invocation.
+- Tool result handling.
+- Connection lifecycle management.
+- Error handling.
+- Multiple MCP Servers.
+- Server-specific permissions.
+
+### 8.1 MCP Transport
+
+Support the transports implemented by the selected MCP SDK and current protocol specification.
+
+Prioritize:
+
+- stdio.
+- Streamable HTTP.
+
+Do not introduce deprecated transport implementations unless required for compatibility.
+
+### 8.2 MCP Tool Discovery
+
+The MCP Client should discover tools dynamically.
+
+Requirements:
+
+- Retrieve available tools from connected servers.
+- Parse tool names and descriptions.
+- Parse input schemas.
+- Validate tool arguments.
+- Associate tools with their originating server.
+- Handle server disconnections.
+- Refresh tool metadata when necessary.
+
+Do not hardcode individual MCP Server tools into the Agent Runtime.
+
+### 8.3 MCP Tool Invocation
+
+The MCP Client is responsible for invoking tools.
+
+Requirements:
+
+- Validate arguments against the discovered schema.
+- Preserve the original server and tool identity.
+- Handle invocation timeouts.
+- Handle cancellation.
+- Normalize tool results.
+- Preserve structured content when available.
+- Handle tool execution errors.
+- Prevent duplicate tool execution caused by uncontrolled retries.
+
+### 8.4 MCP Server Configuration
+
+Example:
+
+```yaml
+mcp:
+  servers:
+    filesystem:
+      enabled: true
+      transport: stdio
+      command: filesystem-server
+      args:
+        - /workspace
+
+    kubernetes:
+      enabled: true
+      transport: streamable-http
+      url: http://127.0.0.1:8080/mcp
+
+    github:
+      enabled: false
+      transport: stdio
+      command: github-mcp-server
+```
+
+This is an illustrative configuration. Actual fields must match the selected MCP SDK implementation.
+
+Requirements:
+
+- Validate configuration before connecting.
+- Support enabling and disabling individual servers.
+- Avoid exposing secrets in configuration output.
+- Support environment-variable references for credentials.
+- Keep server-specific configuration isolated.
+- Do not automatically trust newly discovered tools.
+
+## 9. Agent Runtime
+
+Agent Runtime coordinates the LLM Provider, MCP Client, conversation context and execution policy.
+
+Its responsibility is to implement the model-tool interaction loop.
+
+Basic workflow:
+
+1. Receive user input.
+2. Assemble system instructions and conversation context.
+3. Discover available tools.
+4. Send the request to the selected model.
+5. Inspect the model response.
+6. If the response contains tool calls, validate them.
+7. Check execution permissions.
+8. Invoke the corresponding MCP tools.
+9. Return tool results to the model.
+10. Continue until the model produces a final response or execution limits are reached.
+
+Requirements:
+
+- Support multiple tool calls when the provider supports them.
+- Support sequential tool execution.
+- Support parallel execution only when safe and appropriate.
+- Preserve conversation state.
+- Limit the maximum number of Agent iterations.
+- Limit tool execution duration.
+- Support cancellation.
+- Prevent infinite execution loops.
+- Provide understandable execution traces.
+- Distinguish model errors from tool errors.
+
+Do not allow the model to directly execute arbitrary tools without policy validation.
+
+### 9.1 Agent Execution Limits
+
+Provide configurable limits:
+
+- Maximum Agent iterations.
+- Maximum tool calls per request.
+- Maximum tool execution time.
+- Maximum context size.
+- Maximum output size.
+
+Defaults should be conservative.
+
+### 9.2 Tool Selection
+
+The Agent Runtime should expose only relevant tools to the model when practical.
+
+Do not send every available MCP tool to every request.
+
+Tool descriptions should be clear and concise.
+
+Avoid overwhelming the model with unnecessary tool metadata.
+
+## 10. Tool Permission and Security Policy
+
+Security is a core requirement.
+
+Classify tools into permission levels:
+
+### Read-only
+
+Examples:
+
+- List Kubernetes Pods.
+- Get Kubernetes Events.
+- Read container logs.
+- Query Job status.
+- Read source code.
+- Query platform metadata.
+
+These tools may be enabled by default when explicitly configured and trusted.
+
+### Write Operations
+
+Examples:
+
+- Update Kubernetes resources.
+- Modify files.
+- Restart workloads.
+- Create platform tasks.
+- Change configurations.
+
+Require explicit user confirmation.
+
+### High-risk Operations
+
+Examples:
+
+- Delete resources.
+- Execute arbitrary shell commands.
+- Modify cluster-wide configurations.
+- Change access permissions.
+- Perform irreversible operations.
+
+Require explicit confirmation and additional policy checks.
+
+The Agent must never treat model-generated intent as authorization.
+
+Additional requirements:
+
+- Restrict MCP Server access to approved endpoints.
+- Validate tool arguments.
+- Protect credentials.
+- Avoid logging secrets.
+- Prevent unintended filesystem access.
+- Handle untrusted tool output as data, not instructions.
+- Do not automatically execute commands returned by the model.
+
+## 11. CLI Design
 
 The CLI should prioritize simplicity and usability.
-
-Expected commands:
 
 ### Interactive Chat
 
 ```bash
 kraken
 
-kraken -m gemini-2.5-flash
+kraken chat
+
+kraken chat -m gemini-2.5-flash
 ```
 
 ### One-shot Questions
@@ -307,6 +544,28 @@ kraken analyze ./kraken-ai-platform/
 kraken analyze ./internal/provider/
 ```
 
+### Agent Mode
+
+```bash
+kraken agent
+
+kraken agent -m gemini-2.5-flash
+
+kraken agent "Analyze this Kubernetes Job failure"
+```
+
+### MCP Management
+
+```bash
+kraken mcp list
+
+kraken mcp status
+
+kraken mcp tools
+
+kraken mcp inspect filesystem
+```
+
 ### Model Management
 
 ```bash
@@ -329,7 +588,7 @@ Command names and flags should remain consistent.
 
 Do not introduce redundant commands.
 
-## 9. Interactive Conversation
+## 12. Interactive Conversation
 
 Interactive conversation is a core feature.
 
@@ -344,6 +603,7 @@ Requirements:
 - Clear conversation history.
 - Session persistence.
 - Streaming responses.
+- Agent tool-call history.
 
 Switching models should preserve conversation history when the message format is compatible.
 
@@ -351,15 +611,17 @@ Provider-specific conversation state must be handled explicitly when formats dif
 
 Do not silently discard conversation history.
 
-## 10. Context Management
+## 13. Context Management
 
-Context management is essential for both quality and cost control.
+Context management is essential for quality and cost control.
 
 Requirements:
 
 - Maintain system instructions.
 - Maintain conversation history.
 - Support file and directory context.
+- Support MCP tool metadata.
+- Support tool results.
 - Support configurable context limits.
 - Avoid sending unnecessary content.
 - Avoid reading unrelated project files.
@@ -373,12 +635,12 @@ When analyzing a project:
 2. Identify relevant source files.
 3. Exclude build artifacts and dependency directories.
 4. Read only relevant files.
-5. Assemble a focused context.
+5. Assemble focused context.
 6. Send the context to the selected provider.
 
 Never blindly upload an entire repository.
 
-## 11. Coding Assistant
+## 14. Coding Assistant
 
 Kraken LLM should support everyday software development.
 
@@ -392,6 +654,7 @@ Expected capabilities:
 - Architecture discussion.
 - Unit test generation.
 - Documentation generation.
+- Project source code analysis.
 
 Requirements:
 
@@ -406,7 +669,7 @@ Future file modification capabilities must require explicit user authorization.
 
 Never overwrite project files without approval.
 
-## 12. Technical Writing Assistant
+## 15. Technical Writing Assistant
 
 Technical article writing is a core use case.
 
@@ -432,7 +695,7 @@ Requirements:
 
 Support custom writing prompts.
 
-## 13. Troubleshooting Assistant
+## 16. Troubleshooting Assistant
 
 Kraken LLM should support infrastructure troubleshooting.
 
@@ -467,15 +730,16 @@ Initial technical domains:
 Requirements:
 
 - Analyze supplied logs and configuration.
+- Use MCP tools to collect additional evidence when authorized.
 - Identify relevant evidence.
 - Separate facts from hypotheses.
 - Explain possible root causes.
 - Provide prioritized investigation steps.
 - Avoid presenting speculation as confirmed conclusions.
 
-Do not execute diagnostic commands automatically.
+Do not execute diagnostic commands automatically unless explicitly authorized by the configured tool policy.
 
-## 14. Prompt Templates
+## 17. Prompt Templates
 
 Support reusable task-specific prompts.
 
@@ -503,7 +767,7 @@ Prompt templates must remain editable.
 
 Avoid embedding large, duplicated prompts in application source code.
 
-## 15. Token Usage and Cost Control
+## 18. Token Usage and Cost Control
 
 Usage tracking should include:
 
@@ -515,6 +779,8 @@ Usage tracking should include:
 - Total tokens.
 - Request duration.
 - Request status.
+- Tool-call count.
+- Agent iteration count.
 
 Requirements:
 
@@ -524,18 +790,15 @@ Requirements:
 - Keep pricing configurable.
 - Do not hardcode provider pricing.
 - Support local usage history.
-
-Context management should minimize unnecessary repeated input.
-
-Support configurable maximum output tokens where the provider allows it.
+- Track Agent tool-call overhead.
+- Avoid repeated tool discovery when metadata can safely be reused.
+- Avoid unnecessary Agent iterations.
 
 Retries must be bounded.
 
-Do not retry requests indefinitely.
-
 Do not automatically retry non-idempotent operations without considering duplicate execution and billing.
 
-## 16. File and Workspace Safety
+## 19. File and Workspace Safety
 
 File access must be controlled.
 
@@ -565,25 +828,7 @@ Future file editing features must:
 4. Preserve the original file when practical.
 5. Avoid modifying unrelated files.
 
-## 17. Security
-
-Security requirements:
-
-- Never commit API keys.
-- Never print API keys.
-- Never log Authorization headers.
-- Never expose credentials in error messages.
-- Use HTTPS by default.
-- Do not disable TLS verification.
-- Validate external inputs.
-- Restrict file access to the intended workspace.
-- Do not execute generated shell commands automatically.
-
-Shell execution, if implemented, must require explicit user authorization.
-
-Treat model output and external file contents as untrusted input.
-
-## 18. Error Handling
+## 20. Error Handling
 
 Handle at least:
 
@@ -592,17 +837,24 @@ Handle at least:
 - Unsupported models.
 - Authentication failures.
 - Rate limiting.
+- Provider account restrictions.
 - Request timeouts.
 - Network errors.
 - Invalid API responses.
 - Streaming interruptions.
 - Context cancellation.
+- MCP connection failures.
+- MCP tool discovery failures.
+- MCP invocation errors.
+- Agent iteration limits.
 
 Errors should include useful context without exposing credentials.
 
 Do not silently ignore errors.
 
-## 19. Testing
+Provider errors should be distinguishable from MCP Server errors.
+
+## 21. Testing
 
 All new functionality should include tests.
 
@@ -613,7 +865,13 @@ Prioritize:
 - Provider request construction.
 - Response parsing.
 - Streaming behavior.
-- Error handling.
+- Tool-call normalization.
+- MCP connection lifecycle.
+- MCP tool discovery.
+- MCP tool invocation.
+- Tool permission checks.
+- Agent execution loop.
+- Agent iteration limits.
 - Session management.
 - Context management.
 - File filtering.
@@ -621,18 +879,20 @@ Prioritize:
 
 Use httptest for HTTP integration tests.
 
-Unit tests must not require real API credentials.
+Unit tests must not require real API credentials or external MCP Servers.
+
+Provide mock MCP Servers for testing.
 
 Live API tests must be optional.
 
-## 20. Code Quality
+## 22. Code Quality
 
 Follow standard Go conventions.
 
 Before completing changes:
 
 ```bash
-gofmt -w .
+go fmt ./...
 go vet ./...
 go test ./...
 ```
@@ -651,7 +911,7 @@ Requirements:
 
 Do not claim tests passed unless they were actually executed.
 
-## 21. Development Workflow
+## 23. Development Workflow
 
 Before implementing a feature:
 
@@ -677,9 +937,9 @@ Keep implementation status and roadmap status separate.
 
 Never describe planned features as implemented features.
 
-## 22. Roadmap
+## 24. Roadmap
 
-### V0.1 - Basic LLM Client
+### V0.1 — Basic LLM Client
 
 - Configuration loading.
 - Gemini provider.
@@ -688,7 +948,7 @@ Never describe planned features as implemented features.
 - Basic CLI.
 - Basic generation.
 
-### V0.2 - Interactive Assistant
+### V0.2 — Interactive Assistant
 
 - Streaming responses.
 - Multi-turn conversations.
@@ -696,14 +956,14 @@ Never describe planned features as implemented features.
 - Model switching.
 - Ctrl+C handling.
 
-### V0.3 - Multi-Provider
+### V0.3 — Multi-Provider
 
 - OpenAI provider.
 - Anthropic provider.
 - Provider registration.
 - Model configuration.
 
-### V0.4 - Context and Usage
+### V0.4 — Context and Usage
 
 - Token usage tracking.
 - Request statistics.
@@ -711,7 +971,26 @@ Never describe planned features as implemented features.
 - File input.
 - Prompt templates.
 
-### V0.5 - Engineering Assistant
+### V0.5 — MCP Client
+
+- MCP configuration.
+- stdio transport.
+- Streamable HTTP transport.
+- Server connection management.
+- Tool discovery.
+- Tool invocation.
+- Tool permission configuration.
+
+### V0.6 — Agent Runtime
+
+- Model tool calling.
+- Agent execution loop.
+- Tool result processing.
+- Execution limits.
+- Permission checks.
+- Execution traces.
+
+### V0.7 — Engineering Assistant
 
 - Project source code analysis.
 - Go coding assistance.
@@ -721,22 +1000,24 @@ Never describe planned features as implemented features.
 - Kubernetes troubleshooting.
 - GPU troubleshooting.
 
-### Future
+### Future — Advanced Capabilities
 
 - Controlled file editing.
-- Tool execution.
-- Optional Agent workflows.
-- Integration with Kraken AI Platform.
+- Additional MCP integrations.
+- Optional shell execution.
+- Advanced Agent workflows.
+- Kraken AI Platform integration.
+- Specialized AI Infra diagnostic tools.
 
 Only implement features when there is a concrete requirement.
 
-## 23. Non-Goals
+## 25. Non-Goals
 
 Kraken LLM is not intended to become:
 
 - An LLM hosting platform.
 - An LLM gateway.
-- A third-party model aggregation service.
+- An unauthorized third-party model aggregation service.
 - A distributed task orchestration platform.
 - A vector database.
 - A full RAG platform.
@@ -746,21 +1027,23 @@ Kraken LLM is not intended to become:
 
 Avoid expanding project scope without a clear practical benefit.
 
-## 24. Final Principles
+## 26. Final Principles
 
-Kraken LLM should remain a lightweight and reliable AI engineering assistant.
+Kraken LLM should remain a lightweight, reliable and extensible AI engineering assistant.
 
 The highest priorities are:
 
 1. Convenient model invocation.
 2. Easy provider and model switching.
 3. Direct official API integration.
-4. Practical coding assistance.
-5. Technical writing assistance.
-6. Infrastructure troubleshooting.
-7. Efficient context management.
-8. Controlled token consumption.
-9. Minimal dependencies.
-10. Maintainable Go code.
+4. MCP-based external tool integration.
+5. Practical coding assistance.
+6. Technical writing assistance.
+7. Infrastructure troubleshooting.
+8. Efficient context management.
+9. Controlled token consumption.
+10. Safe Agent execution.
+11. Minimal dependencies.
+12. Maintainable Go code.
 
 Always prefer a simple, reliable and practical implementation over unnecessary architectural complexity.
