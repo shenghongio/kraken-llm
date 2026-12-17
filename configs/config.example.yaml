@@ -1,0 +1,41 @@
+# Kraken LLM 示例配置。
+# 复制为 config.yaml 后按需修改：
+#   cp configs/config.example.yaml config.yaml
+#
+# 注意：config.yaml 已被 .gitignore 排除，不要提交含密钥的文件（§19）。
+
+# 默认使用的模型名，必须是下面 models 列表中的某一项。
+default_model: gpt-4o
+
+# Provider 连接配置。
+# api_key 强烈建议留空，改用环境变量提供，避免密钥落盘（§17）：
+#   openai → OPENAI_API_KEY
+#   ark    → ARK_API_KEY
+# 环境变量优先于此处配置的 api_key。
+providers:
+  openai:
+    # OpenAI 官方端点，留空则使用默认值 https://api.openai.com/v1。
+    base_url: https://api.openai.com/v1
+
+  ark:
+    # 火山方舟的 OpenAI 兼容端点。
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+
+# 模型声明。name 必须在全局唯一（重名会在启动时被拒绝）。
+# 不要在模型里写 default 字段——默认模型只由顶层 default_model 决定。
+models:
+  - name: gpt-4o
+    provider: openai
+
+  - name: doubao-seed-1-6-250615
+    provider: ark
+
+# 全局请求参数，对所有模型生效。
+request:
+  # 单次请求超时（秒）。非正数或不配置时回落到 120 秒。
+  timeout_seconds: 120
+
+  # 单次请求最大输出 token 数。非正数或不配置时回落到 1024。
+  # 不要留空：留空会导致 max_tokens 字段被省略，上游 API 使用自身默认上限，
+  # 输出长度与成本都不可控（§2.4）。
+  max_output_tokens: 1024
