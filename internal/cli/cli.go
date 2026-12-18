@@ -13,6 +13,7 @@ import (
 	"github.com/shenghongio/kraken-llm/internal/config"
 	"github.com/shenghongio/kraken-llm/internal/model"
 	"github.com/shenghongio/kraken-llm/internal/provider"
+	"github.com/shenghongio/kraken-llm/internal/provider/gemini"
 	"github.com/shenghongio/kraken-llm/internal/provider/openai"
 )
 
@@ -70,6 +71,7 @@ Usage:
 Flags for ask:
   -m, --model string    model name defined in config (default: config default_model)
   -s, --system string   system instruction prepended to the conversation
+  --stream              stream the reply token by token (Gemini only)
   -v, --verbose         print token usage to Stderr
 `)
 }
@@ -87,6 +89,7 @@ func (a *App) runAsk(args []string) int {
 	modelName := fs.String("m", "", "model name from config")
 	system := fs.String("system", "", "system instruction prepended to the conversation")
 	verbose := fs.Bool("v", false, "print token usage to Stderr")
+	stream := fs.Bool("stream", false, "stream the reply token by token")
 	// 同时注册长选项短选项。两处默认值必须一致：
 	// flag.StringVar 会把默认值写回变量，默认值为空会覆盖掉上面的默认路径。
 	fs.StringVar(configPath, "c", defaultConfigPath, "shorthand for -config")
@@ -135,11 +138,24 @@ func (a *App) runAsk(args []string) int {
 	// ctr+c 优雅终端，把信号传递到context，在途http 请求被取消
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	resp, err := providerClient.Generate(ctx, &provider.Request{
+	rep := &provider.Request{
 		Messages:          []provider.Message{{Role: provider.RoleUser, Content: prompt}},
 		MaxTokens:         cfg.MaxTokens(),
 		SystemInstruction: *system,
-	})
+	}
+
+	// 要求流式时必须真正支持流式，否则明确报错
+	// 而不是静默退化成非流式以为在逐字输出
+	if *stream {
+		streamer, ok := providerClient.(provider.StreamingProvider)
+		if !ok {
+			a.errorf("ask: provider %q does not support streaming", resolve.Provider)
+			return exitUsage
+		}
+		return a.runStream(ctx, streamer, rep, resolve.Name, *verbose)
+	}
+
+	resp, err := providerClient.Generate(ctx, rep)
 	if err != nil {
 		// 上下文被取消时给出更友好的提示，而不是打印一段 http: context canceled
 		if ctx.Err() != nil {
@@ -157,14 +173,17 @@ func (a *App) runAsk(args []string) int {
 	return exitOK
 }
 
-// newProvider 按模型声明的 provider 名构造客户端。目前只实现 OpenAI 兼容协议，
-// openai 与 ark 共用同一份实现，差异仅在于 base_url 与密钥来源。
+// newProvider 按模型声明的 provider 名构造客户端。
+// openai 与 ark 共用 OpenAI 兼容实现，差异仅在于 base_url 与密钥来源；
+// gemini 使用 Google 原生协议，单独一个包。
 // 其他 provider 先明确报错，而不是让用户以为已支持。
 func newProvider(cfg *config.Config, m *model.Model, apiKey string) (provider.Provider, error) {
+	pc := cfg.Providers[m.Provider]
 	switch m.Provider {
 	case "openai", "ark":
-		pc := cfg.Providers[m.Provider]
 		return openai.New(apiKey, m.Name, pc.BaseURL, cfg.Timeout()), nil
+	case "gemini":
+		return gemini.New(apiKey, m.Name, pc.BaseURL, cfg.Timeout()), nil
 	default:
 		return nil, fmt.Errorf("provider %q is not implemented yet", m.Provider)
 	}
@@ -191,6 +210,71 @@ func (a *App) runModels(args []string) int {
 			marker = "* "
 		}
 		fmt.Fprintf(a.Stdout, "%s%-24s %s\n", marker, m.Name, m.Provider)
+	}
+	return exitOK
+}
+
+// runStream 逐段接受并实施输出，避免等完整响应
+// 文本写 stdout,诊断写stderr，报错与非流式一致的分流约定
+// 管道与重定向拿到的仍然是纯回复内容
+func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req *provider.Request, modelName string, verbose bool) int {
+	stream, err := sp.OpenStream(ctx, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			a.errorf("ask: canceled %v", ctx.Err())
+			return exitRuntime
+		}
+		a.errorf("ask: %v", err)
+		return exitRuntime
+	}
+
+	// 无论正常结束还是中途失败都必须释放连接
+	// 否则响应体未关闭会导致连接泄漏
+	defer func() {
+		if cerr := stream.Close(); cerr != nil {
+			a.errorf("ask: failed to close stream: %v", cerr)
+		}
+	}()
+	var (
+		usage        *provider.Usage
+		finishReason string
+	)
+	for {
+		recv, err := stream.Recv()
+		// io.EOF 表示上游正常发完，不再视为错误
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			// ctr+c 与超时都会走到这里，给出可读提示而非原始 net错误
+			if ctx.Err() != nil {
+				a.errorf("ask: canceled %v", err)
+				return exitRuntime
+			}
+			a.errorf("ask: %v", err)
+			return exitRuntime
+		}
+		// 增量文本直接写出，不额外增加换行，否则文字会被拆成多行
+		if recv.Text != "" {
+			fmt.Fprint(a.Stdout, recv.Text)
+		}
+		if recv.FinishReason != "" {
+			finishReason = recv.FinishReason
+		}
+		if recv.Usage != nil {
+			usage = recv.Usage
+		}
+	}
+	// 流结束后补一个换行，让终端提示符回到下一行
+	fmt.Fprintln(a.Stdout)
+
+	// 结束原因非正常值时提示，避免误以为拿到半截回答却以为已说完
+	// Gemini的正常结束时STOP其余视为异常
+	if finishReason != "" && strings.ToUpper(finishReason) != "STOP" {
+		a.errorf("ask: %s 回复未正常结束 (finishReason=%s），可能被截断", modelName, finishReason)
+	}
+	if verbose && usage != nil {
+		fmt.Fprintf(a.Stderr, "model=%s input=%d output=%d total=%d\\n", modelName, usage.InputTokens, usage.OutputTokens, usage.TotalTokens)
 	}
 	return exitOK
 }

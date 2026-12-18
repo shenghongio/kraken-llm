@@ -11,6 +11,7 @@ default_model: gpt-4o
 # api_key 强烈建议留空，改用环境变量提供，避免密钥落盘（§17）：
 #   openai → OPENAI_API_KEY
 #   ark    → ARK_API_KEY
+#   gemini → GEMINI_API_KEY
 # 环境变量优先于此处配置的 api_key。
 providers:
   openai:
@@ -21,6 +22,11 @@ providers:
     # 火山方舟的 OpenAI 兼容端点。
     base_url: https://ark.cn-beijing.volces.com/api/v3
 
+  gemini:
+    # Google Gemini 原生协议端点，走 :generateContent 而非 OpenAI 兼容接口。
+    # base_url 必须包含 /v1beta，否则拼接出的路径会出错。
+    base_url: https://generativelanguage.googleapis.com/v1beta
+
 # 模型声明。name 必须在全局唯一（重名会在启动时被拒绝）。
 # 不要在模型里写 default 字段——默认模型只由顶层 default_model 决定。
 models:
@@ -29,6 +35,10 @@ models:
 
   - name: doubao-seed-1-6-250615
     provider: ark
+
+  # Gemini 的模型名写裸名即可，代码内部会拼接 /models/{name}:generateContent。
+  # - name: gemini-3.5-flash-lite
+  #   provider: gemini
 
 # 全局请求参数，对所有模型生效。
 request:

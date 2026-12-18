@@ -14,7 +14,10 @@ import (
 
 // 编译期断言：*OpenAI 实现了 provider.Provider 接口。
 // 一旦接口签名变更，这里会立即编译失败。
-var _ provider.Provider = (*OpenAI)(nil)
+var (
+	_ provider.Provider          = (*OpenAI)(nil)
+	_ provider.StreamingProvider = (*OpenAI)(nil)
+)
 
 // OpenAI 官方 API 的默认基础配置地址
 // 接入其他官方 OpenAI兼容端点 (火山方舟)时，通过BaseURL 配置覆盖即可
@@ -62,6 +65,15 @@ type chatRequest struct {
 	Messages    []chatMessage `json:"messages"`
 	MaxTokens   int           `json:"max_tokens,omitempty"`
 	Temperature float64       `json:"temperature,omitempty"`
+	// Stream 为真实上游以SSE事件流返回，而非一次性JSON
+	Stream bool `json:"stream,omitempty"`
+	// StreamOptions 让上游在流末尾附带usage
+	StreamOptions *streamOptions `json:"stream_options,omitempty"`
+}
+
+// streamOptions 是流式请求的附加选项
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 // chatResponse 是 /chat/completions 的响应体，只声明本版需要的字段。
@@ -80,9 +92,24 @@ type chatResponse struct {
 	} `json:"usage"`
 }
 
+// streamChunk 是流式响应中的单段，增量文本在 choices[0].delta.content 上。
+type streamChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content string `json:"content"`
+		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
+}
+
 // Generate 发起一次非流式对话请求，把统一的 provider.Request
 // 翻译为 OpenAI 协议，并把结果归一化回 provider.Response。
-// 流式能力属 V0.2，本版刻意不实现（§5 不强迫 Provider 支持未实现能力）。
+// 流式版本见 OpenStream，两者共享 buildRequest 与错误处理约定。
 func (o *OpenAI) Generate(ctx context.Context, req *provider.Request) (*provider.Response, error) {
 	// 凭据与模型缺失属于配置错误，应在发请求前就失败
 	if o.APIKey == "" {
@@ -91,37 +118,11 @@ func (o *OpenAI) Generate(ctx context.Context, req *provider.Request) (*provider
 	if o.Model == "" {
 		return nil, fmt.Errorf("openai: missing openai_model")
 	}
-	body := chatRequest{
-		Model:       o.Model,
-		MaxTokens:   req.MaxTokens,
-		Temperature: req.Temperature,
-	}
-
-	// 系统提示词作为独立的 system 消息置于最前，
-	// 而非混入对话历史，避免把协议差异泄漏到上层
-	if req.SystemInstruction != "" {
-		body.Messages = append(body.Messages, chatMessage{
-			Role:    "system",
-			Content: req.SystemInstruction,
-		})
-	}
-	// provider.RoleAssistant 映射为 OpenAI 的 "assistant"，
-	// 其余一律按 "user" 处理。
-	for _, m := range req.Messages {
-		role := "user"
-		if m.Role == provider.RoleAssistant {
-			role = "assistant"
-		}
-		body.Messages = append(body.Messages, chatMessage{Role: role, Content: m.Content})
-	}
-	// 空消息会构造非法请求，提前拦截
-	if len(body.Messages) == 0 {
-		return nil, fmt.Errorf("openai: empty messages")
-	}
-	payload, err := json.Marshal(body)
+	body, err := o.buildRequest(req, false)
 	if err != nil {
 		return nil, fmt.Errorf("openai: marshal request: %w", err)
 	}
+	payload, err := json.Marshal(body)
 	url := o.BaseURL + "/chat/completions"
 	// 绑定 ctx，使上层取消或超时可以真正中断在途请求
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(payload))
@@ -157,13 +158,158 @@ func (o *OpenAI) Generate(ctx context.Context, req *provider.Request) (*provider
 		return nil, fmt.Errorf("openai: empty choices")
 	}
 
-	// TODO: 已知待完善点：未处理 finish_reason（如 length 截断、content_filter）， 未处理多 choices，也未统计真实耗时（§18 用量与状态字段）。
+	// TODO: 已知待完善点：仅取第一个 choice，也未统计真实耗时（§18 用量与状态字段）。
 	return &provider.Response{
-		Text: cr.Choices[0].Message.Content,
+		Text:         cr.Choices[0].Message.Content,
+		FinishReason: cr.Choices[0].FinishReason,
 		Usage: provider.Usage{
 			InputTokens:  cr.Usage.PromptTokens,
 			OutputTokens: cr.Usage.CompletionTokens,
 			TotalTokens:  cr.Usage.TotalTokens,
 		},
+	}, nil
+}
+
+// buildRequest 把统一的 provider.Request 翻译成 OpenAI 协议请求体。
+// 非流式与流式共用，避免两处字段漂移。
+func (o *OpenAI) buildRequest(req *provider.Request, stream bool) (*chatRequest, error) {
+	body := &chatRequest{
+		Model:       o.Model,
+		MaxTokens:   req.MaxTokens,
+		Temperature: req.Temperature,
+	}
+	// 流式时必须显式请求用量，否则末尾不带 usage，无法统计 token。
+	if stream {
+		body.Stream = true
+		body.StreamOptions = &streamOptions{IncludeUsage: true}
+	}
+	// 系统提示词作为独立的 system 消息置于最前，不混入对话历史。
+	if req.SystemInstruction != "" {
+		body.Messages = append(body.Messages, chatMessage{
+			Role:    "system",
+			Content: req.SystemInstruction,
+		})
+	}
+	// provider.RoleAssistant 映射为 OpenAI 的 assistant，其余按 user 处理。
+	for _, m := range req.Messages {
+		role := "user"
+		if m.Role == provider.RoleAssistant {
+			role = "assistant"
+		}
+		body.Messages = append(body.Messages, chatMessage{Role: role, Content: m.Content})
+	}
+	// 空消息会构造非法请求，提前拦截。
+	if len(body.Messages) == 0 {
+		return nil, fmt.Errorf("openai: empty messages")
+	}
+	return body, nil
+}
+
+// openaiStream 实现 provider.Stream，从 SSE 事件流中逐段取文本。
+type openaiStream struct {
+	reader *provider.SSEReader
+	body   io.ReadCloser
+	done   bool
+	closed bool
+}
+
+// Recv 返回下一个增量事件。io.EOF 表示流正常结束。
+func (s *openaiStream) Recv() (*provider.StreamEvent, error) {
+	if s.done {
+		return nil, io.EOF
+	}
+	for {
+		ev, err := s.reader.Next()
+		if err != nil {
+			// io.EOF 说明上游关闭且未发 [DONE]，按正常结束处理。
+			return nil, err
+		}
+
+		// [DONE] 是结束标记而非 JSON，必须在解析前单独判断。
+		if ev.Data == "[DONE]" {
+			s.done = true
+			return nil, io.EOF
+		}
+
+		var chunk streamChunk
+		if err := json.Unmarshal([]byte(ev.Data), &chunk); err != nil {
+			// 解析失败说明协议不符，不能静默丢弃。
+			return nil, fmt.Errorf("openai: parse stream chunk: %w", err)
+		}
+
+		out := &provider.StreamEvent{}
+		// 首段可能只带 role 而无 content，此时 Text 为空属正常。
+		if len(chunk.Choices) > 0 {
+			out.Text = chunk.Choices[0].Delta.Content
+			out.FinishReason = chunk.Choices[0].FinishReason
+		}
+		// 用量仅出现一次，部分端点会单独发一段 choices 为空的用量段。
+		if chunk.Usage != nil {
+			out.Usage = &provider.Usage{
+				InputTokens:  chunk.Usage.PromptTokens,
+				OutputTokens: chunk.Usage.CompletionTokens,
+				TotalTokens:  chunk.Usage.TotalTokens,
+			}
+		}
+		// 无文本、无结束原因、无用量的段对上层无意义，继续读下一段。
+		if out.Text == "" && out.FinishReason == "" && out.Usage == nil {
+			continue
+		}
+		return out, nil
+	}
+}
+
+// Close 释放 HTTP 响应体。幂等，可安全重复调用。
+func (s *openaiStream) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	return s.body.Close()
+}
+
+// OpenStream 发起流式请求并返回读取端。
+// OpenAI 官方与火山方舟共用此实现，二者都是 /chat/completions 兼容协议。
+func (o *OpenAI) OpenStream(ctx context.Context, req *provider.Request) (provider.Stream, error) {
+	if o.APIKey == "" {
+		return nil, fmt.Errorf("openai: missing api key")
+	}
+	if o.Model == "" {
+		return nil, fmt.Errorf("openai: missing model")
+	}
+
+	body, err := o.buildRequest(req, true)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("openai: marshal request: %w", err)
+	}
+
+	url := o.BaseURL + "/chat/completions"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(payload))
+	if err != nil {
+		return nil, fmt.Errorf("openai: build request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	// 密钥只走 Authorization 头，不拼进 URL。
+	httpReq.Header.Set("Authorization", "Bearer "+o.APIKey)
+
+	resp, err := o.HTTPClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("openai: do request: %w", err)
+	}
+	// 非 2xx 时响应体不是事件流，读出后作为错误信息并关闭。
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return nil, fmt.Errorf("openai: api status %d: %s", resp.StatusCode, provider.Truncate(data, 512))
+	}
+
+	return &openaiStream{
+		reader: provider.NewSSEReader(resp.Body),
+		body:   resp.Body,
 	}, nil
 }

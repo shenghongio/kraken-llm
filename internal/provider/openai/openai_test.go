@@ -270,3 +270,209 @@ func TestNewDefaults(t *testing.T) {
 		t.Fatalf("expected 120s default timeout, got %v", o.HTTPClient.Timeout)
 	}
 }
+
+// TestOpenStreamSuccess 校验流式链路：请求体必须带 stream 与 stream_options，
+// 多段增量应逐段交付，[DONE] 转为 io.EOF。
+func TestOpenStreamSuccess(t *testing.T) {
+	var gotBody chatRequest
+	var gotAccept string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAccept = r.Header.Get("Accept")
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &gotBody); err != nil {
+			t.Errorf("unmarshal request body: %v", err)
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+
+		// 模拟真实上游：首段只带 role，中间逐段增量，
+		// 末尾带 finish_reason 与 usage，最后以 [DONE] 收尾。
+		w.Write([]byte(`data: {"choices":[{"delta":{"role":"assistant"},"index":0}]}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[{"delta":{"content":"你好"},"index":0}]}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[{"delta":{"content":"，世界"},"index":0}]}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}` + "\n\n"))
+		w.Write([]byte(`data: [DONE]` + "\n\n"))
+	}))
+	defer srv.Close()
+
+	o := New("sk-test", "gpt-4o", srv.URL, 10*time.Second)
+	stream, err := o.OpenStream(context.Background(), &provider.Request{
+		Messages:  []provider.Message{{Role: provider.RoleUser, Content: "hi"}},
+		MaxTokens: 128,
+	})
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	defer stream.Close()
+
+	// 请求体必须显式开启流式并请求用量，否则拿不到 usage。
+	if !gotBody.Stream {
+		t.Fatal("request must set stream=true")
+	}
+	if gotBody.StreamOptions == nil || !gotBody.StreamOptions.IncludeUsage {
+		t.Fatal("request must set stream_options.include_usage=true")
+	}
+	if gotAccept != "text/event-stream" {
+		t.Errorf("Accept = %q, want text/event-stream", gotAccept)
+	}
+
+	var (
+		texts        []string
+		finishReason string
+		usage        *provider.Usage
+	)
+	for {
+		ev, err := stream.Recv()
+		// [DONE] 必须被翻译成 io.EOF，而不是解析错误。
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("recv: %v", err)
+		}
+		if ev.Text != "" {
+			texts = append(texts, ev.Text)
+		}
+		if ev.FinishReason != "" {
+			finishReason = ev.FinishReason
+		}
+		if ev.Usage != nil {
+			usage = ev.Usage
+		}
+	}
+
+	// 首段只带 role，必须被跳过，不产生空文本事件。
+	if len(texts) != 2 {
+		t.Fatalf("got %d text events, want 2: %v", len(texts), texts)
+	}
+	if strings.Join(texts, "") != "你好，世界" {
+		t.Errorf("joined text = %q", strings.Join(texts, ""))
+	}
+	if finishReason != "stop" {
+		t.Errorf("finishReason = %q, want stop", finishReason)
+	}
+	if usage == nil || usage.TotalTokens != 13 {
+		t.Errorf("usage = %+v, want total 13", usage)
+	}
+}
+
+// TestOpenStreamDoneIsEOF 校验仅含 [DONE] 的流立即以 io.EOF 结束。
+func TestOpenStreamDoneIsEOF(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	o := New("sk-test", "gpt-4o", srv.URL, 10*time.Second)
+	stream, err := o.OpenStream(context.Background(), &provider.Request{
+		Messages: []provider.Message{{Role: provider.RoleUser, Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	defer stream.Close()
+
+	if _, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("Recv err = %v, want io.EOF", err)
+	}
+}
+
+// TestOpenStreamHTTPError 校验非 2xx 时在 OpenStream 阶段即失败，
+// 不会把错误 JSON 当成事件交给上层。
+func TestOpenStreamHTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	}))
+	defer srv.Close()
+
+	o := New("sk-test", "gpt-4o", srv.URL, 10*time.Second)
+	_, err := o.OpenStream(context.Background(), &provider.Request{
+		Messages: []provider.Message{{Role: provider.RoleUser, Content: "hi"}},
+	})
+	if err == nil {
+		t.Fatal("expected error on non-2xx response")
+	}
+	if !strings.Contains(err.Error(), "429") {
+		t.Errorf("error should contain status code, got: %v", err)
+	}
+}
+
+// TestOpenStreamInvalidJSON 校验事件负载非法时返回解析错误，而非静默跳过，
+// 避免用户拿到残缺回答却无从察觉。
+func TestOpenStreamInvalidJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("data: {not json}\n\n"))
+	}))
+	defer srv.Close()
+
+	o := New("sk-test", "gpt-4o", srv.URL, 10*time.Second)
+	stream, err := o.OpenStream(context.Background(), &provider.Request{
+		Messages: []provider.Message{{Role: provider.RoleUser, Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	defer stream.Close()
+
+	if _, err := stream.Recv(); err == nil {
+		t.Fatal("expected parse error on invalid json chunk")
+	} else if err == io.EOF {
+		t.Fatal("invalid json must not be treated as normal EOF")
+	}
+}
+
+// TestOpenStreamCloseIdempotent 校验 Close 可重复调用而不报错，
+// 这是 defer 与显式关闭同时存在时的必要保证。
+func TestOpenStreamCloseIdempotent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	o := New("sk-test", "gpt-4o", srv.URL, 10*time.Second)
+	stream, err := o.OpenStream(context.Background(), &provider.Request{
+		Messages: []provider.Message{{Role: provider.RoleUser, Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("second close should be no-op, got: %v", err)
+	}
+}
+
+// TestOpenStreamMissingConfig 校验缺少 key 或模型时在发请求前失败。
+func TestOpenStreamMissingConfig(t *testing.T) {
+	cases := []struct {
+		name  string
+		key   string
+		model string
+	}{
+		{"missing key", "", "gpt-4o"},
+		{"missing model", "sk-test", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := New(tc.key, tc.model, "http://127.0.0.1:1", 10*time.Second)
+			_, err := o.OpenStream(context.Background(), &provider.Request{
+				Messages: []provider.Message{{Role: provider.RoleUser, Content: "hi"}},
+			})
+			if err == nil {
+				t.Fatal("expected error for missing config")
+			}
+		})
+	}
+}

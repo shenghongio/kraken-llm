@@ -30,6 +30,10 @@ type Usage struct {
 type Response struct {
 	Text  string
 	Usage Usage
+	// FinishReason 是上游给出的结束原因原文，各协议取值不同。
+	// 空字符串表示上游未提供。调用方不应依赖具体取值，
+	// 只在需要提示"回复是否被截断"时自行判断。
+	FinishReason string
 }
 type Provider interface {
 	Generate(ctx context.Context, req *Request) (*Response, error)
@@ -53,4 +57,27 @@ func Truncate(b []byte, n int) string {
 		cut--
 	}
 	return string(b[:cut]) + "..."
+}
+
+// StreamEvent 是流式响应中的一个增量时间，一次Recv可能只带文本，也可能只带结束原因，用量，三者可任意组合
+type StreamEvent struct {
+	// Text 新增文本，可能为空，
+	Text string
+	// FinishReason 仅在流结束的那一段携带，取值由上游协议决定
+	FinishReason string
+	// Usage 仅在流末尾携带，nil 表示本段不携带用量
+	Usage *Usage
+}
+
+// Stream 是一次流式底化的读取端，反复调用Recv 直到它返回io.EOF 随后必须调用Close 释放资源.Recv 返回非io.EOF 的错误时，流已不可继续读取，调用方仍调用Close
+type Stream interface {
+	Recv() (*StreamEvent, error)
+	Close() error
+}
+
+// StreamingProvider 额外支持流式输出的Provider，独立于Provider：未实现流式的Provider。
+// 不必为满足接口而填充空方法，调用方用类型断言探测
+type StreamingProvider interface {
+	Provider
+	OpenStream(ctx context.Context, req *Request) (Stream, error)
 }

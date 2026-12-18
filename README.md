@@ -1,7 +1,7 @@
 # Kraken LLM
 
-统一多 Provider 的 LLM 命令行工具。V0.1 支持 OpenAI 与火山方舟（Ark）的
-OpenAI 兼容端点，提供一次性问答与模型列举。
+统一多 Provider 的 LLM 命令行工具。V0.2 支持 OpenAI、火山方舟（Ark）与
+Gemini，提供一次性问答、流式输出与模型列举。
 
 ## 为什么
 
@@ -18,18 +18,17 @@ provider 包内部，对外只暴露一个统一的请求/响应结构，让上�
 
 ## 状态
 
-V0.1 已完成：
+V0.2 已完成：
 
-- OpenAI、火山方舟（Ark）provider
-- `kraken ask` 一次性问答
+- OpenAI、火山方舟（Ark）、Gemini provider
+- `kraken ask` 一次性问答，`--stream` 逐段输出
 - `kraken models` 列出配置中的模型
 - 配置文件加载与校验
 - 环境变量优先的密钥管理
 
 尚未实现（见 [AGENTS.md](AGENTS.md) §24）：
 
-- Gemini provider
-- 流式输出与交互式会话
+- 交互式会话
 - MCP 工具调用
 - Agent 模式
 - 上下文文件管理
@@ -62,6 +61,7 @@ cp configs/config.example.yaml config.yaml
 |---|---|
 | OpenAI | `OPENAI_API_KEY` |
 | 火山方舟 | `ARK_API_KEY` |
+| Gemini | `GEMINI_API_KEY` |
 
 ## 使用
 
@@ -78,9 +78,45 @@ kraken ask -s "你是一个简洁的助手" "解释 TCP 三次握手"
 # 查看 token 用量（输出到 stderr，不污染 stdout）
 kraken ask -v "hello"
 
+# 流式输出，边收边打（Ctrl+C 可中断）
+kraken ask --stream "用三句话解释什么是 MCP"
+
+# 流式 + 用量
+kraken ask --stream -v "hello"
+
 # 列出配置中的模型，* 标记默认模型
 kraken models
 ```
+
+### 流式输出
+
+`--stream` 让回复随上游片段逐段打印，首字延迟明显低于非流式。
+正文只写 stdout，用量与诊断信息只写 stderr，因此可直接管道传给下游：
+
+```bash
+kraken ask --stream "写一个 shell 函数" > out.txt
+```
+
+支持的接入方式：
+
+| Provider | 流式实现 |
+|---|---|
+| OpenAI 官方 | `/chat/completions` + `stream: true` |
+| 火山方舟（Ark） | 同上，OpenAI 兼容协议 |
+| Gemini | `:streamGenerateContent?alt=sse` |
+
+OpenAI 兼容端点通过 `stream_options.include_usage` 请求用量，
+这是取回流式 token 数的必要字段。Gemini 的流式用量随最后一段
+`usageMetadata` 返回。
+
+两个协议的结束标记不同：OpenAI 兼容端点发 `data: [DONE]`，
+Gemini 直接断开连接。两者都被等价处理为正常结束。
+
+回复未正常结束（如 `finish_reason` 为 `length` 表示触达输出上限）时，
+stderr 会提示可能被截断。注意 Gemini 返回大写 `STOP`、
+OpenAI 兼容端点返回小写 `stop`，判断时忽略大小写。
+
+`Ctrl+C` 中断会立即释放连接，已打印的部分保持不变、不回滚。
 
 ### 退出码
 
