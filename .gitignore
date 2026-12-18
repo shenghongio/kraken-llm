@@ -1,13 +1,36 @@
-# If you want to ignore files created by your editor/tools, please consider a
-# [global .gitignore](https://help.github.com/articles/ignoring-files).
-
+# 编译产物
+/kraken
+/kraken-*
 /bin/
-/man/
+/dist/
+/build/
+
+# 测试与覆盖率产物
+*.test
+*.out
 coverage.txt
-cri-integration-coverage.txt
-profile.out
-containerd.test
-_site/
-releases/*.tar.gz
-releases/*.tar.gz.sha256sum
-_output/
+coverage.html
+
+# 本地配置：可能含明文 API key，绝不提交（§19）
+config.yaml
+config.local.yaml
+*.local.yaml
+
+# 环境变量与凭据文件（§19：敏感文件默认排除）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+credentials.json
+secrets.json
+
+# 会话与日志（可能含对话内容）
+sessions/
+*.log
+
+# 编辑器与系统
+.idea/
+.vscode/
+.DS_Store

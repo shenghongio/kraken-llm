@@ -1,0 +1,280 @@
+package cli
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/shenghongio/kraken-llm/internal/config"
+	"github.com/shenghongio/kraken-llm/internal/model"
+	"github.com/shenghongio/kraken-llm/internal/provider"
+	"github.com/shenghongio/kraken-llm/internal/provider/gemini"
+	"github.com/shenghongio/kraken-llm/internal/provider/openai"
+)
+
+// 默认配置文件路径，用户可用--config覆盖
+const defaultConfigPath = "config.yaml"
+
+// 退出状态码：0 成功，1 运行失败（请求/网络/上游报错），2 用法或配置错误。
+// 区分二者是为了让脚本能分辨「参数写错了」与「网络抖动，可以重试」。
+const (
+	exitOK      = 0
+	exitRuntime = 1
+	exitUsage   = 2
+)
+
+type App struct {
+	Stdout, Stderr io.Writer
+}
+
+// New 构造默认App ,绑定标准输出与标准错误
+func New() *App {
+	return &App{Stdout: os.Stdout, Stderr: os.Stderr}
+}
+
+// Run 解析参数，并且执行命令，返回进程退出码
+// 退出码作为返回值而不是在内部os.Exit，是为了让调用方都能控制终止时机
+func (a *App) Run(args []string) int {
+	if len(args) == 0 {
+		a.usage()
+		return exitUsage
+	}
+	switch args[0] {
+	case "ask":
+		return a.runAsk(args[1:])
+	case "models":
+		return a.runModels(args[1:])
+	case "help", "-h", "--help":
+		a.usage()
+		return exitOK
+	default:
+		a.errorf("unknown command: %s", args[0])
+		a.usage()
+		return exitUsage
+	}
+}
+
+// usage 输出命令总览，v0.1只有ask 与models,其余命令后续在封装
+func (a *App) usage() {
+	fmt.Fprintf(a.Stdout, `kraken - unified CLI for LLM providers
+
+Usage:
+  kraken ask [flags] <prompt>
+  kraken models [flags]
+  kraken help
+
+Flags for ask:
+  -m, --model string    model name defined in config (default: config default_model)
+  -s, --system string   system instruction prepended to the conversation
+  --stream              stream the reply token by token (Gemini only)
+  -v, --verbose         print token usage to Stderr
+`)
+}
+
+// errorf 统一错误输出格式，便于分辨是程序报错而非模型回复
+func (a *App) errorf(format string, args ...any) {
+	fmt.Fprintf(a.Stderr, "kraken llm"+format+"\n", args...)
+}
+
+// runAsk 执行一次性问答，
+func (a *App) runAsk(args []string) int {
+	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	configPath := fs.String("config", defaultConfigPath, "path to config file")
+	modelName := fs.String("m", "", "model name from config")
+	system := fs.String("system", "", "system instruction prepended to the conversation")
+	verbose := fs.Bool("v", false, "print token usage to Stderr")
+	stream := fs.Bool("stream", false, "stream the reply token by token")
+	// 同时注册长选项短选项。两处默认值必须一致：
+	// flag.StringVar 会把默认值写回变量，默认值为空会覆盖掉上面的默认路径。
+	fs.StringVar(configPath, "c", defaultConfigPath, "shorthand for -config")
+	fs.StringVar(modelName, "model", "", "shorthand for -m")
+	fs.StringVar(system, "s", "", "shorthand for -system")
+
+	if err := fs.Parse(args); err != nil {
+		//flag 已经自己打印了错误与用法，这里不再重复
+		return exitUsage
+	}
+
+	// 提示词由剩余参数拼成，允许不加引号直接写成多个词
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if prompt == "" {
+		a.errorf("ask: prompt is required")
+		return exitUsage
+	}
+	cfg, err := config.LoadConfig(*configPath)
+	if err != nil {
+		// 配置错误属于用法问题，退出码 2
+		a.errorf("ask: %v", err)
+		return exitUsage
+	}
+	models := model.FromConfig(cfg.Models)
+
+	// 未指定模型时使用配置里的default_model。指定了但是不在配置中则直接报错，而不是回到default默认模型
+	name := *modelName
+	if name == "" {
+		name = cfg.DefaultModel
+	}
+	resolve, err := model.Resolve(name, models)
+	if err != nil {
+		a.errorf("ask: %v", err)
+		return exitUsage
+	}
+	key, err := cfg.ProviderAPIKey(resolve.Provider)
+	if err != nil {
+		a.errorf("ask: %v", err)
+		return exitUsage
+	}
+	providerClient, err := newProvider(cfg, resolve, key)
+	if err != nil {
+		a.errorf("ask: %v", err)
+		return exitUsage
+	}
+	// ctr+c 优雅终端，把信号传递到context，在途http 请求被取消
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rep := &provider.Request{
+		Messages:          []provider.Message{{Role: provider.RoleUser, Content: prompt}},
+		MaxTokens:         cfg.MaxTokens(),
+		SystemInstruction: *system,
+	}
+
+	// 要求流式时必须真正支持流式，否则明确报错
+	// 而不是静默退化成非流式以为在逐字输出
+	if *stream {
+		streamer, ok := providerClient.(provider.StreamingProvider)
+		if !ok {
+			a.errorf("ask: provider %q does not support streaming", resolve.Provider)
+			return exitUsage
+		}
+		return a.runStream(ctx, streamer, rep, resolve.Name, *verbose)
+	}
+
+	resp, err := providerClient.Generate(ctx, rep)
+	if err != nil {
+		// 上下文被取消时给出更友好的提示，而不是打印一段 http: context canceled
+		if ctx.Err() != nil {
+			a.errorf("ask: canceled %v", err)
+			return exitRuntime
+		}
+		a.errorf("ask: %v", err)
+		return exitRuntime
+	}
+	fmt.Fprintln(a.Stdout, resp.Text)
+	if *verbose {
+		fmt.Fprintf(a.Stderr, "model=%s input=%d output=%d total=%d\n",
+			resolve.Name, resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.TotalTokens)
+	}
+	return exitOK
+}
+
+// newProvider 按模型声明的 provider 名构造客户端。
+// openai 与 ark 共用 OpenAI 兼容实现，差异仅在于 base_url 与密钥来源；
+// gemini 使用 Google 原生协议，单独一个包。
+// 其他 provider 先明确报错，而不是让用户以为已支持。
+func newProvider(cfg *config.Config, m *model.Model, apiKey string) (provider.Provider, error) {
+	pc := cfg.Providers[m.Provider]
+	switch m.Provider {
+	case "openai", "ark":
+		return openai.New(apiKey, m.Name, pc.BaseURL, cfg.Timeout()), nil
+	case "gemini":
+		return gemini.New(apiKey, m.Name, pc.BaseURL, cfg.Timeout()), nil
+	default:
+		return nil, fmt.Errorf("provider %q is not implemented yet", m.Provider)
+	}
+}
+
+// runModel 列出配置中的模型
+func (a *App) runModels(args []string) int {
+	fs := flag.NewFlagSet("models", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	configPath := fs.String("config", defaultConfigPath, "path to config file")
+	fs.StringVar(configPath, "c", defaultConfigPath, "path to config file (shorthand for --config)")
+
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+	cfg, err := config.LoadConfig(*configPath)
+	if err != nil {
+		a.errorf("models: %v", err)
+		return exitUsage
+	}
+	for _, m := range cfg.Models {
+		marker := "  "
+		if m.Name == cfg.DefaultModel {
+			marker = "* "
+		}
+		fmt.Fprintf(a.Stdout, "%s%-24s %s\n", marker, m.Name, m.Provider)
+	}
+	return exitOK
+}
+
+// runStream 逐段接受并实施输出，避免等完整响应
+// 文本写 stdout,诊断写stderr，报错与非流式一致的分流约定
+// 管道与重定向拿到的仍然是纯回复内容
+func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req *provider.Request, modelName string, verbose bool) int {
+	stream, err := sp.OpenStream(ctx, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			a.errorf("ask: canceled %v", ctx.Err())
+			return exitRuntime
+		}
+		a.errorf("ask: %v", err)
+		return exitRuntime
+	}
+
+	// 无论正常结束还是中途失败都必须释放连接
+	// 否则响应体未关闭会导致连接泄漏
+	defer func() {
+		if cerr := stream.Close(); cerr != nil {
+			a.errorf("ask: failed to close stream: %v", cerr)
+		}
+	}()
+	var (
+		usage        *provider.Usage
+		finishReason string
+	)
+	for {
+		recv, err := stream.Recv()
+		// io.EOF 表示上游正常发完，不再视为错误
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			// ctr+c 与超时都会走到这里，给出可读提示而非原始 net错误
+			if ctx.Err() != nil {
+				a.errorf("ask: canceled %v", err)
+				return exitRuntime
+			}
+			a.errorf("ask: %v", err)
+			return exitRuntime
+		}
+		// 增量文本直接写出，不额外增加换行，否则文字会被拆成多行
+		if recv.Text != "" {
+			fmt.Fprint(a.Stdout, recv.Text)
+		}
+		if recv.FinishReason != "" {
+			finishReason = recv.FinishReason
+		}
+		if recv.Usage != nil {
+			usage = recv.Usage
+		}
+	}
+	// 流结束后补一个换行，让终端提示符回到下一行
+	fmt.Fprintln(a.Stdout)
+
+	// 结束原因非正常值时提示，避免误以为拿到半截回答却以为已说完
+	// Gemini的正常结束时STOP其余视为异常
+	if finishReason != "" && strings.ToUpper(finishReason) != "STOP" {
+		a.errorf("ask: %s 回复未正常结束 (finishReason=%s），可能被截断", modelName, finishReason)
+	}
+	if verbose && usage != nil {
+		fmt.Fprintf(a.Stderr, "model=%s input=%d output=%d total=%d\\n", modelName, usage.InputTokens, usage.OutputTokens, usage.TotalTokens)
+	}
+	return exitOK
+}

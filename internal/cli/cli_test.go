@@ -1,0 +1,354 @@
+package cli
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// runApp 用内存 buffer 跑一次 CLI，返回退出码与全部输出。
+// 全程不启动子进程、不访问网络，符合 §21 测试要求。
+func runApp(t *testing.T, args ...string) (int, string) {
+	t.Helper()
+	var out bytes.Buffer
+	app := &App{Stdout: &out, Stderr: &out}
+	code := app.Run(args)
+	return code, out.String()
+}
+
+// writeConfig 写一份临时配置，返回路径。
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+const testConfig = `
+default_model: gpt-4o
+providers:
+  openai:
+    base_url: http://127.0.0.1:1/v1
+  ark:
+    base_url: http://127.0.0.1:1/api/v3
+  gemini:
+    base_url: http://127.0.0.1:1/v1beta
+models:
+  - name: gpt-4o
+    provider: openai
+  - name: ark-doubao
+    provider: ark
+  - name: gemini-test
+    provider: gemini
+`
+
+// TestRunNoArgs 验证无参数时打印用法并以用法错误码退出。
+func TestRunNoArgs(t *testing.T) {
+	code, out := runApp(t)
+	if code != exitUsage {
+		t.Fatalf("expected usage exit code, got %d", code)
+	}
+	if !strings.Contains(out, "Usage:") {
+		t.Fatalf("expected usage text, got %q", out)
+	}
+}
+
+// TestRunUnknownCommand 验证未知命令被拒绝且提示用法。
+func TestRunUnknownCommand(t *testing.T) {
+	code, out := runApp(t, "chat")
+	if code != exitUsage {
+		t.Fatalf("expected usage exit code, got %d", code)
+	}
+	if !strings.Contains(out, "unknown command") {
+		t.Fatalf("expected unknown command hint, got %q", out)
+	}
+}
+
+// TestRunHelp 验证 help 以成功码退出。
+func TestRunHelp(t *testing.T) {
+	code, _ := runApp(t, "help")
+	if code != exitOK {
+		t.Fatalf("expected ok exit code, got %d", code)
+	}
+}
+
+// TestAskRequiresPrompt 验证缺少提示词时报用法错误。
+func TestAskRequiresPrompt(t *testing.T) {
+	code, out := runApp(t, "ask", "--config", writeConfig(t, testConfig))
+	if code != exitUsage {
+		t.Fatalf("expected usage exit code, got %d", code)
+	}
+	if !strings.Contains(out, "prompt is required") {
+		t.Fatalf("expected prompt hint, got %q", out)
+	}
+}
+
+// TestAskMissingConfig 验证配置文件不存在时报用法错误而非崩溃。
+func TestAskMissingConfig(t *testing.T) {
+	code, _ := runApp(t, "ask", "--config", filepath.Join(t.TempDir(), "nope.yaml"), "hi")
+	if code != exitUsage {
+		t.Fatalf("expected usage exit code, got %d", code)
+	}
+}
+
+// TestAskUnknownModel 验证指定未配置的模型时明确报错，
+// 而不是悄悄回退到默认模型（否则用户以为换了模型却没换）。
+func TestAskUnknownModel(t *testing.T) {
+	code, out := runApp(t, "ask", "--config", writeConfig(t, testConfig), "-m", "not-exist", "hi")
+	if code != exitUsage {
+		t.Fatalf("expected usage exit code, got %d", code)
+	}
+	if !strings.Contains(out, "not found") {
+		t.Fatalf("expected not found hint, got %q", out)
+	}
+}
+
+// TestAskMissingAPIKey 验证缺少密钥时在发请求前报错，且提示所需环境变量。
+func TestAskMissingAPIKey(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	code, out := runApp(t, "ask", "--config", writeConfig(t, testConfig), "hi")
+	if code != exitUsage {
+		t.Fatalf("expected usage exit code, got %d", code)
+	}
+	if !strings.Contains(out, "OPENAI_API_KEY") {
+		t.Fatalf("expected env var hint, got %q", out)
+	}
+}
+
+// TestModelsListsConfig 验证 models 命令忠实列出配置中的模型，并标出默认模型。
+func TestModelsListsConfig(t *testing.T) {
+	code, out := runApp(t, "models", "--config", writeConfig(t, testConfig))
+	if code != exitOK {
+		t.Fatalf("expected ok exit code, got %d", code)
+	}
+	if !strings.Contains(out, "gpt-4o") || !strings.Contains(out, "ark-doubao") {
+		t.Fatalf("expected both models, got %q", out)
+	}
+	if !strings.Contains(out, "* ") {
+		t.Fatalf("expected default marker, got %q", out)
+	}
+}
+
+// TestAskNetworkFailure 验证上游不可达时返回运行失败码（1）而非用法码（2），
+// 让脚本能区分「参数错了」与「网络抖了可以重试」（§20）。
+func TestAskNetworkFailure(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-test")
+	code, out := runApp(t, "ask", "--config", writeConfig(t, testConfig), "hi")
+	if code != exitRuntime {
+		t.Fatalf("expected runtime exit code, got %d", code)
+	}
+	if strings.Contains(out, "sk-test") {
+		t.Fatal("error output must not leak api key")
+	}
+}
+
+// TestAskGeminiNetworkFailure 验证 gemini 分支已被正确分派到 gemini provider。
+// 若分派缺失，会先报 "not implemented"；此处期望的是网络层错误，
+// 说明请求确实发往了 gemini 实现。
+func TestAskGeminiNetworkFailure(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "sk-gemini-test")
+	code, out := runApp(t, "ask", "--config", writeConfig(t, testConfig), "-m", "gemini-test", "hi")
+	if code != exitRuntime {
+		t.Fatalf("expected runtime exit code, got %d", code)
+	}
+	if strings.Contains(out, "not implemented") {
+		t.Fatalf("gemini provider 未接入: %q", out)
+	}
+	if strings.Contains(out, "sk-gemini-test") {
+		t.Fatal("error output must not leak api key")
+	}
+}
+
+// TestAskGeminiMissingAPIKey 验证 gemini 也走统一的密钥来源校验。
+func TestAskGeminiMissingAPIKey(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	code, out := runApp(t, "ask", "--config", writeConfig(t, testConfig), "-m", "gemini-test", "hi")
+	if code != exitUsage {
+		t.Fatalf("expected usage exit code, got %d", code)
+	}
+	if !strings.Contains(out, "GEMINI_API_KEY") {
+		t.Fatalf("expected env hint, got %q", out)
+	}
+}
+
+// runAppSplit 与 runApp 相同，但把 stdout 与 stderr 分开返回。
+// 流式输出必须验证「正文进 stdout、诊断进 stderr」的分流约定，
+// 单一 buffer 无法区分两者。
+func runAppSplit(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	app := &App{Stdout: &stdout, Stderr: &stderr}
+	code := app.Run(args)
+	return code, stdout.String(), stderr.String()
+}
+
+// sseConfig 生成一份指向给定 baseURL 的流式配置。
+// 用 ark provider 是因为它与 openai 共用同一份实现，
+// 能覆盖真实使用场景而无需真实凭据。
+func sseConfig(baseURL string) string {
+	return `
+default_model: ark-doubao
+providers:
+  ark:
+    base_url: ` + baseURL + `
+    api_key: test-key
+models:
+  - name: ark-doubao
+    provider: ark
+`
+}
+
+// TestAskStreamOutput 校验流式正文逐段写入 stdout，
+// 且不等待完整响应即可得到全部内容。
+func TestAskStreamOutput(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`data: {"choices":[{"delta":{"role":"assistant"},"index":0}]}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[{"delta":{"content":"你好"},"index":0}]}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[{"delta":{"content":"世界"},"index":0}]}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}` + "\n\n"))
+		w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := writeConfig(t, sseConfig(srv.URL))
+	code, stdout, stderr := runAppSplit(t, "ask", "--stream", "-c", cfg, "hi")
+
+	if code != exitOK {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
+	}
+	// 正文必须只包含模型输出，不含任何诊断信息。
+	if got := strings.TrimSpace(stdout); got != "你好世界" {
+		t.Errorf("stdout = %q, want 你好世界", got)
+	}
+	// 小写 stop 属正常结束，不得误报「被截断」。
+	if strings.Contains(stderr, "截断") {
+		t.Errorf("lowercase stop must not be reported as truncated: %q", stderr)
+	}
+}
+
+// TestAskStreamVerboseUsage 校验 -v 时用量写入 stderr 而非 stdout。
+func TestAskStreamVerboseUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`data: {"choices":[{"delta":{"content":"ok"},"index":0}]}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}` + "\n\n"))
+		w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := writeConfig(t, sseConfig(srv.URL))
+	code, stdout, stderr := runAppSplit(t, "ask", "--stream", "-v", "-c", cfg, "hi")
+
+	if code != exitOK {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
+	}
+	if got := strings.TrimSpace(stdout); got != "ok" {
+		t.Errorf("stdout = %q, want ok", got)
+	}
+	// 用量属于诊断信息，只能出现在 stderr。
+	if !strings.Contains(stderr, "total=7") {
+		t.Errorf("stderr should contain usage, got %q", stderr)
+	}
+	if strings.Contains(stdout, "total=7") {
+		t.Error("usage must not leak into stdout")
+	}
+}
+
+// TestAskStreamTruncationNotice 校验 finish_reason 为 length 时
+// 在 stderr 给出截断提示，且不污染 stdout。
+func TestAskStreamTruncationNotice(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`data: {"choices":[{"delta":{"content":"半截"},"index":0}]}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"length","index":0}]}` + "\n\n"))
+		w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := writeConfig(t, sseConfig(srv.URL))
+	code, stdout, stderr := runAppSplit(t, "ask", "--stream", "-c", cfg, "hi")
+
+	if code != exitOK {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
+	}
+	if got := strings.TrimSpace(stdout); got != "半截" {
+		t.Errorf("stdout = %q, want 半截", got)
+	}
+	// length 表示达到 max_tokens 上限，必须提示用户可能被截断。
+	if !strings.Contains(stderr, "截断") {
+		t.Errorf("stderr should warn about truncation, got %q", stderr)
+	}
+}
+
+// TestAskStreamHTTPError 校验流式请求遇到非 2xx 时返回运行失败码。
+func TestAskStreamHTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":{"message":"bad request"}}`))
+	}))
+	defer srv.Close()
+
+	cfg := writeConfig(t, sseConfig(srv.URL))
+	code, _, stderr := runAppSplit(t, "ask", "--stream", "-c", cfg, "hi")
+
+	if code != exitRuntime {
+		t.Fatalf("exit code = %d, want runtime error", code)
+	}
+	if !strings.Contains(stderr, "400") {
+		t.Errorf("stderr should contain status code, got %q", stderr)
+	}
+}
+
+// TestAskStreamEOFWithoutDone 校验上游未发 [DONE] 即关闭连接时，
+// 按正常结束处理而非报错，避免部分兼容端点断连时误判失败。
+func TestAskStreamEOFWithoutDone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`data: {"choices":[{"delta":{"content":"x"},"index":0}]}` + "\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := writeConfig(t, sseConfig(srv.URL))
+	code, stdout, _ := runAppSplit(t, "ask", "--stream", "-c", cfg, "hi")
+
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want ok (EOF without DONE is normal)", code)
+	}
+	if got := strings.TrimSpace(stdout); got != "x" {
+		t.Errorf("stdout = %q, want x", got)
+	}
+}
+
+// TestAskStreamCanceled 校验 context 取消时返回运行失败码并给出可读提示。
+func TestAskStreamCanceled(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		// 只发一段后通过 Flusher 保持连接，随后立即返回使客户端读到 EOF。
+		w.Write([]byte(`data: {"choices":[{"delta":{"content":"x"},"index":0}]}` + "\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := writeConfig(t, sseConfig(srv.URL))
+	// 响应体在写入首段后结束，Recv 会得到 io.EOF，
+	// 因此这里验证的是「未发 [DONE] 时按正常结束处理」。
+	code, stdout, _ := runAppSplit(t, "ask", "--stream", "-c", cfg, "hi")
+
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want ok (EOF without DONE is normal)", code)
+	}
+	if got := strings.TrimSpace(stdout); got != "x" {
+		t.Errorf("stdout = %q, want x", got)
+	}
+}

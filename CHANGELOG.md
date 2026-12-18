@@ -1,0 +1,80 @@
+# Changelog
+
+本文件记录项目的所有重要变更。
+
+格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+## [0.2.0]
+
+流式输出：V0.2 主题是把「等完整回复」改为「边收边打」。
+
+### 新增
+
+- Provider 层流式契约：`StreamEvent`、`Stream`（`Recv`/`Close`）、
+  `StreamingProvider` 三个类型，与 `Provider` 解耦，
+  因此不强制所有 provider 实现流式
+- 通用 SSE 解析器 `SSEReader`，Gemini 与 OpenAI 兼容端点共用一份实现：
+  支持注释行、多行 `data`、空事件、文件末尾残留段与 `[DONE]` 透传
+- Gemini provider：非流式 `generateContent` 与
+  流式 `streamGenerateContent?alt=sse`
+- OpenAI 兼容端点流式：请求带 `stream: true`，
+  并通过 `stream_options.include_usage` 取回 token 用量；
+  同时覆盖 OpenAI 官方与火山方舟（Ark）
+- `kraken ask --stream`：边收边打印，流结束后补换行，
+  用量与诊断信息仍写入 stderr
+- `Response` 新增 `FinishReason`：非 `stop`/`STOP` 时在 stderr 提示可能被截断
+
+### 修复
+
+- Gemini 端点路径缺少斜杠导致 404
+- Gemini 返回大写 `STOP`、OpenAI 兼容端点返回小写 `stop`，
+  统一转大写比较，避免大小写差异误报「回复被截断」
+- 流式输出误用 `Fprintln` 导致每个增量片段独占一行，
+  文字被拆成多行；改为 `Fprint` 后恢复自然的打字机效果
+
+### 工程
+
+- 流式测试全部基于 `httptest`，覆盖正常流、`[DONE]` 转 `io.EOF`、
+  非 2xx、非法 JSON、空段跳过、`Close` 幂等、缺配置校验
+- CLI 流式测试分开捕获 stdout 与 stderr，
+  用于固化「正文进 stdout、诊断进 stderr」的分流约定
+
+### 已知限制
+
+- 仅使用响应的第一个 choice
+- 无会话持久化与上下文文件管理
+- 中断流式请求时，已打印的部分内容不回滚
+
+## [0.1.0]
+
+初始版本：可用的最小闭环。
+
+### 新增
+
+- Provider 抽象接口，区分共享请求/响应结构与 provider 私有结构
+- OpenAI provider，同时兼容 OpenAI 官方与火山方舟（Ark）的
+  OpenAI 兼容端点
+- `kraken ask`：一次性问答，支持指定模型与系统提示词
+- `kraken models`：列出配置中的模型并标记默认模型
+- `--verbose` 输出 token 用量到 stderr
+- 配置文件加载与启动期校验：默认模型存在性、模型名唯一性、
+  provider 引用有效性
+- 密钥管理：环境变量优先，配置文件兜底
+- 请求超时与最大输出 token 的默认值兜底
+
+### 工程
+
+- 格式、静态检查、测试三合一的 `make check` 提交前基线
+- 全部测试基于 `httptest` 本地 mock，不依赖真实凭据
+- 退出码区分运行失败（1）与用法错误（2）
+
+### 已知限制
+
+- 仅支持非流式请求
+- 仅实现 OpenAI 兼容协议；Gemini、Anthropic 尚未实现
+- 未处理 `finish_reason`（如长度截断、内容过滤）
+- 仅使用响应的第一个 choice
+- 无会话持久化与上下文文件管理
