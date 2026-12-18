@@ -107,6 +107,30 @@ func TestAskUnknownModel(t *testing.T) {
 	if !strings.Contains(out, "not found") {
 		t.Fatalf("expected not found hint, got %q", out)
 	}
+	// config 与 model 包的错误文本已自带 "config:" 类别前缀，
+	// CLI 若再叠一层会输出 "config: config:"，这里固化只有一层。
+	if strings.Contains(out, "config: config:") {
+		t.Errorf("duplicated category prefix: %q", out)
+	}
+	if !strings.Contains(out, "ask: config:") {
+		t.Errorf("expected single category prefix, got %q", out)
+	}
+}
+
+// TestErrorPrefixNoGlue 验证程序名前缀与子命令之间不粘连。
+// 早期前缀为 "kraken llm"，与 "ask: ..." 拼接后输出 "kraken llmask:"，
+// 两个词粘成一个不存在的单词。
+func TestErrorPrefixNoGlue(t *testing.T) {
+	code, out := runApp(t, "chat")
+	if code != exitUsage {
+		t.Fatalf("expected usage exit code, got %d", code)
+	}
+	if !strings.HasPrefix(out, "kraken: ") {
+		t.Errorf("expected prefix %q, got %q", "kraken: ", out)
+	}
+	if strings.Contains(out, "llmask") {
+		t.Errorf("program name glued with subcommand: %q", out)
+	}
 }
 
 // TestAskMissingAPIKey 验证缺少密钥时在发请求前报错，且提示所需环境变量。

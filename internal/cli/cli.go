@@ -76,9 +76,11 @@ Flags for ask:
 `)
 }
 
-// errorf 统一错误输出格式，便于分辨是程序报错而非模型回复
+// errorf 统一错误输出格式，便于分辨是程序报错而非模型回复。
+// 调用方自带子命令与错误类别（如 "ask: config: ..."），
+// 这里只补程序名前缀，避免格式串拼接导致词与词粘连。
 func (a *App) errorf(format string, args ...any) {
-	fmt.Fprintf(a.Stderr, "kraken llm"+format+"\n", args...)
+	fmt.Fprintf(a.Stderr, "kraken: "+format+"\n", args...)
 }
 
 // runAsk 执行一次性问答，
@@ -109,7 +111,8 @@ func (a *App) runAsk(args []string) int {
 	}
 	cfg, err := config.LoadConfig(*configPath)
 	if err != nil {
-		// 配置错误属于用法问题，退出码 2
+		// config 与 model 包的错误文本已自带 "config:" 类别前缀，
+		// 这里不能再加，否则出现 "ask: config: config: ..." 双前缀
 		a.errorf("ask: %v", err)
 		return exitUsage
 	}
@@ -132,7 +135,7 @@ func (a *App) runAsk(args []string) int {
 	}
 	providerClient, err := newProvider(cfg, resolve, key)
 	if err != nil {
-		a.errorf("ask: %v", err)
+		a.errorf("ask: provider: %v", err)
 		return exitUsage
 	}
 	// ctr+c 优雅终端，把信号传递到context，在途http 请求被取消
@@ -157,12 +160,12 @@ func (a *App) runAsk(args []string) int {
 
 	resp, err := providerClient.Generate(ctx, rep)
 	if err != nil {
-		// 上下文被取消时给出更友好的提示，而不是打印一段 http: context canceled
+		// 上下文被取消时给出简短提示，不再重复打印 err 里同样的 "context canceled"
 		if ctx.Err() != nil {
-			a.errorf("ask: canceled %v", err)
+			a.errorf("ask: canceled")
 			return exitRuntime
 		}
-		a.errorf("ask: %v", err)
+		a.errorf("ask: provider: %v", err)
 		return exitRuntime
 	}
 	fmt.Fprintln(a.Stdout, resp.Text)
@@ -201,6 +204,7 @@ func (a *App) runModels(args []string) int {
 	}
 	cfg, err := config.LoadConfig(*configPath)
 	if err != nil {
+		// 同上，类别前缀由 config 包自带
 		a.errorf("models: %v", err)
 		return exitUsage
 	}
@@ -221,10 +225,10 @@ func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req 
 	stream, err := sp.OpenStream(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
-			a.errorf("ask: canceled %v", ctx.Err())
+			a.errorf("ask: canceled")
 			return exitRuntime
 		}
-		a.errorf("ask: %v", err)
+		a.errorf("ask: provider: %v", err)
 		return exitRuntime
 	}
 
@@ -232,7 +236,7 @@ func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req 
 	// 否则响应体未关闭会导致连接泄漏
 	defer func() {
 		if cerr := stream.Close(); cerr != nil {
-			a.errorf("ask: failed to close stream: %v", cerr)
+			a.errorf("ask: warn: failed to close stream: %v", cerr)
 		}
 	}()
 	var (
@@ -248,10 +252,12 @@ func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req 
 		if err != nil {
 			// ctr+c 与超时都会走到这里，给出可读提示而非原始 net错误
 			if ctx.Err() != nil {
-				a.errorf("ask: canceled %v", err)
+				// 正文可能停在半句，补一个换行避免后续提示粘在尾部
+				fmt.Fprintln(a.Stdout)
+				a.errorf("ask: canceled")
 				return exitRuntime
 			}
-			a.errorf("ask: %v", err)
+			a.errorf("ask: provider: %v", err)
 			return exitRuntime
 		}
 		// 增量文本直接写出，不额外增加换行，否则文字会被拆成多行
@@ -271,10 +277,11 @@ func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req 
 	// 结束原因非正常值时提示，避免误以为拿到半截回答却以为已说完
 	// Gemini的正常结束时STOP其余视为异常
 	if finishReason != "" && strings.ToUpper(finishReason) != "STOP" {
-		a.errorf("ask: %s 回复未正常结束 (finishReason=%s），可能被截断", modelName, finishReason)
+		a.errorf("ask: warn: 回复未正常结束 (finishReason=%s），可能被截断", finishReason)
 	}
+	// 用量属诊断信息，只写 stderr，避免污染可管道输出的 stdout
 	if verbose && usage != nil {
-		fmt.Fprintf(a.Stderr, "model=%s input=%d output=%d total=%d\\n", modelName, usage.InputTokens, usage.OutputTokens, usage.TotalTokens)
+		fmt.Fprintf(a.Stderr, "model=%s input=%d output=%d total=%d\n", modelName, usage.InputTokens, usage.OutputTokens, usage.TotalTokens)
 	}
 	return exitOK
 }
