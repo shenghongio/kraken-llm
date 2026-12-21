@@ -7,6 +7,29 @@
 
 ## [Unreleased]
 
+## [0.4.0]
+
+Model Registry：V0.4 主题是把「模型别名 / API Model ID / 精确版本能力」三者分离，
+并在请求发送前做本地能力校验。
+
+### 新增
+
+- 配置模型新增 `model`（API Model ID）与 `capabilities`（能力引用）字段，
+  与 `name`（别名）三者分离；旧配置（只写 name + provider）行为不变
+- `internal/model` 能力注册表：三态 `supported` / `unsupported` / `unknown`，
+  未登记的模型与参数一律按 unknown 处理，绝不静默当作支持
+- 请求发送前本地能力校验：`-s` 系统指令与 `--stream` 流式若被明确标记为
+  unsupported，则本地拦截并给出清晰错误，不再发出必然失败的请求
+
+### 变更
+
+- CLI 构造 provider 时改传 `ModelID`（API Model ID）而非 `Name`（别名），
+  回退逻辑收敛在 `model.FromConfig`，provider 层零改动
+
+### 工程
+
+- 新增 8 个测试：model 5、config 1、cli 2
+
 ## [0.3.0]
 
 可观测性：V0.3 主题是把「单次请求发生了什么」变成一行可读的观测记录。

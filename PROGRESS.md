@@ -1,6 +1,6 @@
 # Kraken LLM 开发进度与决策记录
 
-> 更新于 2026-12-21，分支 `dev/v0.3`，工作区含 V0.3 可观测性改动（尚未提交）。
+> 更新于 2026-12-21，分支 `dev/v0.3`，工作区含 V0.3 可观测性与 V0.4 Model Registry 改动（尚未提交）。
 > 本文档记录各阶段已完成内容、过程中遗漏或踩到的问题、以及待决策事项。
 
 ---
@@ -10,12 +10,12 @@
 | 项 | 状态 |
 |---|---|
 | 分支 | `dev/v0.3`（自 `dev/v0.2` 切出，尚未提交/推送） |
-| 工作区 | 含 V0.3 可观测性改动（待提交） |
+| 工作区 | 含 V0.3 可观测性与 V0.4 Model Registry 改动（待提交） |
 | 格式 / 静态检查 | `gofmt -l .` 无输出，`go vet ./...` 通过 |
-| 测试 | 7 个包全部通过，共 90 个测试函数 |
+| 测试 | 7 个包全部通过，共 98 个测试函数 |
 | 依赖 | 仅 `gopkg.in/yaml.v3`（最小依赖） |
 | 工具链 | mise 固定 Go 1.27.1（`mise.toml`） |
-| 生产代码规模 | 约 1427 行（9 个文件） |
+| 生产代码规模 | 约 1531 行（10 个文件） |
 
 ### 提交历史
 
@@ -29,9 +29,9 @@
 
 | 包 | 测试数 | 说明 |
 |---|---|---|
-| `internal/cli` | 22 | 子命令、退出码、stdout/stderr 分流、流式输出、观测行、截断提示、version |
-| `internal/config` | 18 | 加载、校验、密钥解析、敏感字段 |
-| `internal/model` | 3 | 模型解析与回退 |
+| `internal/cli` | 24 | 子命令、退出码、stdout/stderr 分流、流式输出、观测行、截断提示、version、能力校验 |
+| `internal/config` | 19 | 加载、校验、密钥解析、敏感字段、Model Registry 字段 |
+| `internal/model` | 8 | 模型解析、别名/API Model ID 分离、能力三态 |
 | `internal/provider` | 2 | 共享工具（截断） |
 | `internal/provider`（SSE） | 8 | SSE 解析边界 |
 | `internal/provider/gemini` | 20 | 非流式 + 流式 |
@@ -167,6 +167,36 @@
 
 - `TestVersionCommand`、`TestAskVerboseRecord`、`TestAskStreamVerboseHasTTFT`、`TestAskNonStreamTruncationNotice`。
 
+### 阶段 5：V0.4 Model Registry 基础（分支 `dev/v0.3`，未提交）
+
+**已完成**
+
+| 能力 | 实现 |
+|---|---|
+| 三字段分离 | `ModelConfig` 新增 `model`（API Model ID）与 `capabilities`（能力引用），与 `name`（别名）分离 |
+| 运行期回退 | `model.FromConfig`：`model` 空回退到 `name`，`capabilities` 空回退到 `model`，旧配置零改动 |
+| 能力注册表 | `internal/model/capabilities.go` 内置 `map[string]*Capabilities`，三态 `supported`/`unsupported`/`unknown`，初始为空 |
+| 三态语义 | 未登记一律 `unknown`；`unknown` 放行、`unsupported` 拦截，绝不静默当作支持 |
+| 请求参数校验 | CLI 在 Resolve 后、Provider 初始化前校验 `-s`（system_instruction）与 `--stream`（stream） |
+| Provider 零改动 | `newProvider` 改传 `ModelID` 而非别名，openai/gemini 实现逻辑不变 |
+
+**设计约束**
+
+1. **未知能力不得静默当作支持**：注册表初始为空，任何未登记模型/参数均返回 `unknown`，不做正向假设。
+2. **仅拦截明确 unsupported**：只校验用户显式使用的参数（`-s`、`--stream`），不校验默认的 `MaxTokens`/`Temperature`，避免注册表为空时误伤全部请求。
+3. **回退逻辑收敛在 `FromConfig`**：上层（CLI/Provider/配置校验）无感知，向后兼容。
+
+**阶段内新增测试**
+
+- model：`TestFromConfigModelID`、`TestFromConfigCapabilitiesFallback`、`TestCapabilitiesSupported`、`TestCapabilitiesNil`、`TestLookup`
+- config：`TestLoadConfigModelRegistry`
+- cli：`TestValidateCapabilities`、`TestValidateCapabilitiesNil`
+
+**待办（后续增量）**
+
+- 向注册表填充真实模型能力条目（当前为空，全部 unknown）。
+- `MaxTokens`/`Temperature` 参数校验（需先明确默认值语义，见 §三 D6）。
+
 ---
 
 ## 三、待决策事项
@@ -245,6 +275,19 @@ A 的最终范围（已锁定）：
 | `mise activate zsh` 写入 `~/.zshrc` | 永久生效，推荐 |
 | Makefile 内改用 `mise exec` 包装 | 不依赖用户 shell 配置，但 Makefile 与 mise 耦合 |
 | 保持现状并文档注明 | 成本最低 |
+
+### D6. Model Registry 参数校验的默认值语义（待决策）
+
+V0.4 已落地 `-s`（system_instruction）与 `--stream`（stream）两个显式参数的本地校验。
+`MaxTokens` / `Temperature` 尚未纳入校验，原因是它们当前由 CLI 填默认值，无法区分「用户显式指定」与「默认值」。
+
+| 选项 | 内容 | 评价 |
+|---|---|---|
+| 保持现状（默认值放行） | 仅校验 `-s` / `--stream` | 已实现，零误伤 |
+| 默认值不再内置 | CLI 不填默认，仅当用户显式传参时才带上 | 语义最清晰，但需改 CLI 与既有测试 |
+| 三态区分「默认值」 | 注册表为参数增加「默认值」标记 | 复杂度高，收益有限 |
+
+**倾向**：V0.4 保持现状；待注册表填充真实能力后再按需决策。
 
 ---
 

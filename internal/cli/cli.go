@@ -110,7 +110,7 @@ func (a *App) runAsk(args []string) int {
 	configPath := fs.String("config", defaultConfigPath, "path to config file")
 	modelName := fs.String("m", "", "model name from config")
 	system := fs.String("system", "", "system instruction prepended to the conversation")
-	verbose := fs.Bool("v", false, "print token usage to Stderr")
+	verbose := fs.Bool("v", false, "print request observability to Stderr")
 	stream := fs.Bool("stream", false, "stream the reply token by token")
 	// 同时注册长选项短选项。两处默认值必须一致：
 	// flag.StringVar 会把默认值写回变量，默认值为空会覆盖掉上面的默认路径。
@@ -148,6 +148,12 @@ func (a *App) runAsk(args []string) int {
 		a.errorf("ask: %v", err)
 		return exitUsage
 	}
+	// 发送前拦截明确不支持的参数，避免发出必然失败的请求:unknown放行
+	if err := validateCapabilities(model.Lookup(resolve.Capabilities), resolve.Name, *system != "", *stream); err != nil {
+		a.errorf("ask: %v", err)
+		return exitUsage
+	}
+
 	key, err := cfg.ProviderAPIKey(resolve.Provider)
 	if err != nil {
 		a.errorf("ask: %v", err)
@@ -225,17 +231,41 @@ func isTruncated(finishReason string) bool {
 	return strings.ToUpper(finishReason) != "STOP"
 }
 
+// validateCapabilities 对一组已使用参数做本地能力校验（§4.3-5）。
+// 只校验「用户显式使用」的参数，避免默认值误伤：
+//   - systemSet：用户是否通过 -s 指定了系统指令
+//   - stream：用户是否要求流式输出
+// unknown 一律放行——注册表初始为空，未知是常态而非「不支持」；
+// 只有明确 unsupported 才拦截，并给出清晰错误（§4.3-6）。
+// caps 为 nil 时视为全部 unknown，直接放行。
+
+func validateCapabilities(caps *model.Capabilities, name string, systemSet, stream bool) error {
+	if caps == nil {
+		return nil
+	}
+	if systemSet && caps.Supported(model.ParamSystemInstruction) == model.CapUnsupported {
+		return fmt.Errorf("model %q does not support system instruction", name)
+	}
+	if stream && caps.Supported(model.ParamStream) == model.CapUnsupported {
+		return fmt.Errorf("model %q does not support streaming", name)
+	}
+	return nil
+}
+
 // newProvider 按模型声明的 provider 名构造客户端。
 // openai 与 ark 共用 OpenAI 兼容实现，差异仅在于 base_url 与密钥来源；
 // gemini 使用 Google 原生协议，单独一个包。
 // 其他 provider 先明确报错，而不是让用户以为已支持。
+//
+// 注意：传给 Provider 的是 m.ModelID（API Model ID），不是 m.Name（别名）。
+// 回退逻辑已在 model.FromConfig 完成，Provider 与调用方都无需感知。
 func newProvider(cfg *config.Config, m *model.Model, apiKey string) (provider.Provider, error) {
 	pc := cfg.Providers[m.Provider]
 	switch m.Provider {
 	case "openai", "ark":
-		return openai.New(apiKey, m.Name, pc.BaseURL, cfg.Timeout()), nil
+		return openai.New(apiKey, m.ModelID, pc.BaseURL, cfg.Timeout()), nil
 	case "gemini":
-		return gemini.New(apiKey, m.Name, pc.BaseURL, cfg.Timeout()), nil
+		return gemini.New(apiKey, m.ModelID, pc.BaseURL, cfg.Timeout()), nil
 	default:
 		return nil, fmt.Errorf("provider %q is not implemented yet", m.Provider)
 	}

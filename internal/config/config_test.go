@@ -267,3 +267,29 @@ func TestAPIKeyEnvVarMapping(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadConfigModelRegistry 验证 V0.4 新增的 model 与 capabilities 字段能被 YAML 解析，
+// 用于别名与 API Model ID 的分离。
+func TestLoadConfigModelRegistry(t *testing.T) {
+	c, err := LoadConfig(writeConfig(t, `
+default_model: gemini-flash
+providers:
+  gemini:
+    base_url: https://example.com
+models:
+  - name: gemini-flash
+    provider: gemini
+    model: gemini-2.5-flash
+    capabilities: gemini-2.5-flash
+`))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	m := c.Models[0]
+	if m.Model != "gemini-2.5-flash" {
+		t.Errorf("model = %q, want gemini-2.5-flash", m.Model)
+	}
+	if m.Capabilities != "gemini-2.5-flash" {
+		t.Errorf("capabilities = %q, want gemini-2.5-flash", m.Capabilities)
+	}
+}

@@ -29,9 +29,15 @@ type ProviderConfig struct {
 // ModelConfig 是配置文件中一条模型声明。
 // 默认模型只由顶层 default_model 决定，此处刻意不设 default 字段，
 // 避免两套机制并存导致配置与实际行为不一致。
+// Model Registry 把「别名 / API Model ID / 能力」三者分离：
+//   - Name         用户在 CLI 使用的别名，例如 gemini-flash
+//   - Model        实际发给厂商 API 的模型标识，例如 gemini-2.5-flash；留空回退到 Name
+//   - Capabilities 精确模型能力引用的键；留空回退到 Model
 type ModelConfig struct {
-	Name     string `yaml:"name"`
-	Provider string `yaml:"provider"`
+	Name         string `yaml:"name"`
+	Model        string `yaml:"model"`
+	Capabilities string `yaml:"capabilities"`
+	Provider     string `yaml:"provider"`
 }
 
 // RequestConfig 是全局请求参数，对所有模型生效。

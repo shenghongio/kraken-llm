@@ -18,20 +18,24 @@ provider 包内部，对外只暴露一个统一的请求/响应结构，让上�
 
 ## 状态
 
-V0.2 已完成：
+已完成：
 
 - OpenAI、火山方舟（Ark）、Gemini provider
 - `kraken ask` 一次性问答，`--stream` 逐段输出
 - `kraken models` 列出配置中的模型
 - 配置文件加载与校验
 - 环境变量优先的密钥管理
+- `-v` 请求观测行（provider/ttft/elapsed/status/tokens）
+- Model Registry 基础：模型别名 / API Model ID / 能力三态分离，
+  请求发送前本地能力校验
 
-尚未实现（见 [AGENTS.md](AGENTS.md) §16 版本路线图）：
+尚未实现（见 [AGENTS.md](AGENTS.md) §17 版本路线图）：
 
 - 交互式会话
 - MCP 工具调用
 - Agent 模式
 - 上下文文件管理
+- 文件上下文输入
 - 用量统计持久化
 
 ## 安装
@@ -43,7 +47,7 @@ mise install
 make build
 ```
 
-产物为仓库根目录下的 `kraken`。
+产物为 `bin/` 目录下的 `kraken`。
 
 ## 配置
 
@@ -62,6 +66,17 @@ cp configs/config.example.yaml config.yaml
 | OpenAI | `OPENAI_API_KEY` |
 | 火山方舟 | `ARK_API_KEY` |
 | Gemini | `GEMINI_API_KEY` |
+
+模型声明支持三个字段（详见 `configs/config.example.yaml`）：
+
+| 字段 | 含义 |
+|---|---|
+| `name` | CLI 使用的别名 |
+| `model` | 实际发给厂商 API 的模型标识（留空回退到 `name`） |
+| `capabilities` | 能力引用键（留空回退到 `model`） |
+
+未登记的模型与参数能力按 `unknown` 处理，不会静默当作支持；
+被明确标记为 `unsupported` 的参数（`-s` / `--stream`）会在请求前被本地拦截。
 
 ## 使用
 

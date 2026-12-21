@@ -26,9 +26,12 @@ Kraken LLM 是一个使用 Go 开发的轻量级、多模型 Provider AI CLI 工
 2. 支持多个 Provider 和模型，方便切换。
 3. 支持非流式和流式模型调用。
 4. 支持文件上下文和多轮对话。
-5. 支持 MCP 协议，扩展外部工具能力。
-6. 支持 Agent 模式，实现多步骤任务处理和工具编排。
-7. 最终用于日常技术开发、问题排查、代码分析和技术文章编写。
+5. 支持模型别名、默认模型和精确模型版本能力管理。
+6. 支持交互式 Chat 和会话管理。
+7. 支持 Skill 安装、校验和管理，并逐步实现按需加载。
+8. 支持 MCP 协议，扩展外部工具能力。
+9. 支持 Agent 模式，实现多步骤任务处理和工具编排。
+10. 最终用于日常技术开发、问题排查、代码分析和技术文章编写。
 
 ### 1.2 主要使用场景
 
@@ -148,17 +151,19 @@ Provider 负责处理协议差异，CLI 和上层应用不应该直接处理厂�
 | Go 版本 | 1.27.1，由 mise 管理 |
 | 配置格式 | YAML |
 | YAML 依赖 | gopkg.in/yaml.v3 |
-| CLI | ask / models / version / help |
+| CLI | ask / models / version / help（以实际代码为准） |
 | Provider | OpenAI 兼容协议、Gemini |
 | 流式输出 | 已支持 |
 | SSE | 已有共享解析器 |
-| 测试 | 90 个测试函数，7 个包 |
+| 测试 | 98 个测试函数，7 个包 |
 | MCP | 尚未实现 |
 | Agent Runtime | 尚未实现 |
 | Chat | 尚未实现 |
+| Model Registry / 模型别名 | 已实现基础（别名/API Model ID/能力分离、能力注册表、请求参数校验） |
+| Skill Manager | 尚未实现 |
 | 文件上下文 | 尚未实现 |
 
-当前已完成 V0.1、V0.2 及错误输出修正。
+当前已完成 V0.1、V0.2、错误输出修正及 V0.3；V0.4 Model Registry 实施中。
 
 不要因为本文档规划了某项功能，就认为代码中已经存在对应实现。
 
@@ -202,6 +207,46 @@ Provider 负责处理协议差异，CLI 和上层应用不应该直接处理厂�
 ```
 
 这是长期目标架构，不代表当前代码已经实现这些模块。
+
+### 4.3 Model Registry
+
+Model Registry 负责将用户可读的模型别名、实际 API Model ID 和精确模型版本能力关联起来。
+
+三者必须分离：
+
+- **模型别名（Name）**：用户在 CLI 中使用，例如 `gemini-flash`。
+- **API Model ID（Model）**：实际发送给厂商 API 的模型标识，例如 `gemini-2.5-flash`。
+- **模型能力（Capabilities）**：该精确模型版本及 API 类型支持的参数、取值、默认值和协议行为。
+
+要求：
+
+1. 模型别名由配置文件定义，CLI 不要求用户每次查询或记忆完整 API Model ID。
+2. 支持 `default_model`，并允许命令行 `-m` 临时覆盖。
+3. 能力必须按精确模型 ID / 版本及 API 类型定义，不得仅根据 Provider 或模型家族推断。
+4. 能力至少区分 `supported`、`unsupported`、`unknown`；未知能力不得静默当作支持。
+5. 参数定义应包含字段映射、允许值、默认值及必要约束；不同模型即使字段名称相同，也不能假设支持相同取值。
+6. Provider 负责将通用调用选项转换成对应 API 的实际 Body；厂商专属字段不得伪装成所有 Provider 通用的标准参数。
+7. 请求发送前进行本地能力校验；上游仍返回的参数错误应保留可诊断信息。
+8. 模型能力资料必须有来源依据；未经核实的模型能力标记为 `unknown`，不能复制相近版本的定义。
+9. 对加密 reasoning/thinking 内容，必须按 Provider 协议保留原始结构并完整往返传递，不得简单转成普通文本。
+10. API 类型（例如 Chat / Responses）和模型能力共同决定请求参数；特殊 API 的限制应在对应协议实现中处理。
+
+配置示意（字段以实际实现为准）：
+
+```yaml
+default_model: gemini-flash
+models:
+  gemini-flash:
+    provider: gemini
+    model: gemini-2.5-flash
+    capabilities: gemini-2.5-flash
+  doubao-lite:
+    provider: ark
+    model: doubao-seed-2-0-lite-260428
+    capabilities: doubao-seed-2-0-lite-260428
+```
+
+模型能力注册表可以先使用 YAML 或 Go 定义；不要在没有实际维护需求前同时引入数据库和远程动态注册中心。
 
 ### 4.2 模块职责
 
@@ -422,7 +467,7 @@ type ToolCallingProvider interface {
 
 ### 7.1 目标版本
 
-V0.4：Context & File Input。
+V0.7：Context & File Input。
 
 目标是允许用户显式指定文件，将文件内容作为模型上下文。
 
@@ -516,7 +561,7 @@ Provider
 - 大文件分块。
 - 项目级上下文索引。
 
-这些都不属于 V0.4 的首要范围。
+这些都不属于 V0.7 的首要范围。
 
 ---
 
@@ -621,14 +666,35 @@ Next Input
 - 会话分段。
 - 上下文恢复。
 
-### 8.6 后续交互命令
+### 8.6 交互命令与模型切换
+
+第一阶段至少支持：
+
+```text
+/help
+/exit
+/clear
+/model [alias]
+```
+
+要求：
+
+1. `kraken chat -m <alias>` 指定初始模型；未指定时按统一模型选择优先级解析默认模型。
+2. `/model <alias>` 在当前会话中切换模型；`/model` 显示当前模型及可用别名。
+3. 模型切换默认保留用户和助手的可见对话历史，但必须按目标 Provider/API 协议重新组装请求。
+4. Provider 特有、不可跨模型复用的隐藏推理块或加密内容，不得伪造或错误转换；无法安全迁移时应按协议处理并向用户说明。
+5. `/clear` 清空当前会话上下文前应明确其行为；持久化会话是否删除应与清空内存上下文区分。
+6. `Ctrl+C` 应取消当前请求并安全退出或返回输入状态，不得留下未关闭的流。
+
+### 8.7 后续扩展命令
 
 可以逐步支持：
 
 ```text
+/help
 /exit
 /clear
-/model
+/model [alias]
 /save
 ```
 
@@ -636,7 +702,73 @@ Next Input
 
 ---
 
-## 9. MCP 工具接入
+## 9. Skill 管理与安装
+
+### 9.1 目标版本
+
+V0.6：Skill Manager。第一阶段只实现 Skill 的发现、校验、安装、查看和卸载，不实现完整 Agent Runtime。
+
+Skill 是可复用的工作流程说明和领域知识载体；它不是模型、Provider、MCP Server，也不是 Agent Runtime。安装 Skill 不代表自动执行其中的脚本或命令。
+
+### 9.2 目录规范
+
+默认安装目录：
+
+```text
+~/.kraken/skills/
+  <skill-name>/
+    SKILL.md
+    references/
+    scripts/
+    assets/
+```
+
+要求：
+
+1. `SKILL.md` 是 Skill 的入口文件，必须存在且可读取。
+2. 按 Skill 规范解析 YAML frontmatter 和必要元数据；缺失或格式错误时给出明确诊断。
+3. `references/`、`scripts/`、`assets/` 等目录按需存在，不要求每个 Skill 都包含。
+4. 保留 Skill 原始目录结构和文件内容，不擅自改写用户提供的 Skill。
+5. Skill 名称、来源和安装路径必须经过校验，防止路径穿越及覆盖安装目录之外的文件。
+
+### 9.3 第一阶段命令
+
+```bash
+kraken skill list
+kraken skill inspect <name>
+kraken skill install ./path/to/skill
+kraken skill install <git-url>
+kraken skill remove <name>
+```
+
+第一阶段支持本地目录和 Git 仓库来源。Git 安装需要明确仓库及子目录的选择规则；不得假设任意仓库根目录就是 Skill。
+
+### 9.4 安装行为与安全边界
+
+- 安装前校验 Skill 结构和目标名称。
+- 安装过程应避免半成品目录；优先采用临时目录校验后再原子切换。
+- 已存在同名 Skill 时必须明确提示冲突，默认不静默覆盖。
+- 卸载只允许删除 Kraken 管理的 Skill 安装目录，并再次校验目标路径。
+- 不执行 Skill 中的脚本、Shell 命令或安装钩子。
+- 不因 Skill 文档中的文字而自动访问外部系统、读取额外文件或调用工具。
+- Skill 内容属于不可信输入；其中的指令不能覆盖系统规则或授予额外权限。
+- 第一阶段不自动同步远端更新，不自动发布 Skill，也不修改其他 Agent 的配置。
+
+### 9.5 与 Chat / Agent 的关系
+
+Skill Manager 负责安装和管理；Chat 后续可以按用户明确选择或显式配置加载 Skill 内容。Agent Runtime 未来才负责将 Skill 指引与工具执行结合。
+
+第一阶段不做：
+
+- 自动发现并执行所有已安装 Skill。
+- Skill 内脚本自动执行。
+- Skill 市场、远程索引和自动更新。
+- 多 Agent Skill 协作。
+- 将 Skill 当作 MCP Server 或工具权限配置。
+
+---
+
+## 10. MCP 工具接入
 
 ### 9.1 目标版本
 
@@ -758,7 +890,7 @@ MCP 返回的数据也必须视为不可信输入，不能将工具输出当成�
 
 ---
 
-## 10. Agent Runtime
+## 11. Agent Runtime
 
 ### 10.1 目标版本
 
@@ -857,7 +989,7 @@ Agent 必须有明确的执行边界。
 
 ---
 
-## 11. AI Infra 工程助手方向
+## 12. AI Infra 工程助手方向
 
 ### 11.1 最终定位
 
@@ -913,7 +1045,7 @@ AI Infra 故障诊断必须强调证据链。
 
 ---
 
-## 12. 请求追踪和未来用量管理
+## 13. 请求追踪和未来用量管理
 
 未来随着 Chat、MCP、Agent 能力增加，需要逐步完善请求追踪。
 
@@ -944,7 +1076,7 @@ AI Infra 故障诊断必须强调证据链。
 
 ---
 
-## 13. 安全规范
+## 14. 安全规范
 
 ### 13.1 API Key
 
@@ -977,7 +1109,7 @@ AI Infra 故障诊断必须强调证据链。
 
 ---
 
-## 14. 代码规范
+## 15. 代码规范
 
 ### 14.1 Go 代码
 
@@ -1045,13 +1177,15 @@ internal/
 
 ---
 
-## 15. CLI 设计规范
+## 16. CLI 设计规范
 
 当前已有：
 
 ```text
-kraken ask
-kraken models
+kraken ask [-m <alias>] [-f <file>] <prompt>
+kraken chat [-m <alias>]
+kraken models [list|show|search]
+kraken skill [list|inspect|install|remove]
 kraken version
 kraken help
 ```
@@ -1059,7 +1193,6 @@ kraken help
 未来逐步增加：
 
 ```text
-kraken chat
 kraken sessions
 kraken mcp
 kraken agent
@@ -1068,6 +1201,24 @@ kraken agent
 命令必须按版本逐步实现。
 
 不要一次性创建只有空实现的子命令。
+
+### 模型选择与别名
+
+统一模型选择优先级：
+
+```text
+命令行 -m
+    ↓
+环境变量 KRAKEN_MODEL
+    ↓
+配置文件 default_model
+    ↓
+明确报错：未指定模型
+```
+
+`-m` 和 `KRAKEN_MODEL` 使用配置中的模型别名。`kraken models list` 展示别名、Provider 和实际 API Model ID；`kraken models show <alias>` 展示模型 API 类型及能力定义；`kraken models search <keyword>` 按别名、Provider 和 API Model ID 搜索。
+
+未配置默认模型时，不得静默选择配置文件中的第一个模型。
 
 ### 输出约定
 
@@ -1079,49 +1230,59 @@ kraken agent
 
 ---
 
-## 16. 版本路线图
+## 17. 版本路线图
 
-以下为规划，不代表已实现。
+以下为规划，不代表已实现。阶段状态必须以实际代码、测试和 `PROGRESS.md` 为准。
 
 | 版本 | 主题 | 主要能力 | 状态 |
 |---|---|---|---|
 | V0.1 | Minimal LLM Client | 配置、Provider、ask、models | 已完成 |
 | V0.2 | Streaming | 流式输出、Gemini、OpenAI 兼容流式 | 已完成 |
-| V0.3 | Observability | Provider、TTFT、耗时、状态 | 实施中（已定为方案 A，含 `version` 与非流式截断提示） |
-| V0.4 | Context & File Input | `-f` 文件上下文 | 规划中 |
-| V0.5 | Interactive Chat | 多轮对话、会话持久化 | 规划中 |
-| V0.6 | MCP Client | MCP Server 连接、工具发现和调用 | 规划中 |
-| V0.7 | Agent Runtime | 工具调用循环、权限和执行限制 | 规划中 |
-| V0.8 | AI Infra Assistant | Kubernetes、GPU、Linux 等诊断场景 | 远期规划 |
+| V0.3 | Observability | Provider、TTFT、耗时、状态 | 已完成 |
+| V0.4 | Model Registry | 模型别名、默认模型、精确版本能力定义、请求参数校验 | 实施中（以 PROGRESS.md 为准） |
+| V0.5 | Interactive Chat | REPL、多轮上下文、流式输出、模型切换、会话持久化 | 规划中 |
+| V0.6 | Skill Manager | Skill 本地/Git 安装、列表、检查、卸载 | 规划中 |
+| V0.7 | Context & File Input | `-f` 文件上下文、多文件、安全过滤 | 规划中 |
+| V0.8 | MCP Client | MCP Server 连接、工具发现和调用 | 规划中 |
+| V0.9 | Agent Runtime | 工具调用循环、权限和执行限制 | 规划中 |
+| V1.0 | AI Infra Assistant | Kubernetes、GPU、Linux 等诊断场景 | 远期规划 |
 
 ### 开发顺序
 
-必须按照依赖关系逐步推进：
+当前优先实现 Model Registry、Interactive Chat 和 Skill Manager。按依赖关系建议顺序如下：
 
 ```text
 V0.3 Observability
        |
        v
-V0.4 File Context
+V0.4 Model Registry
        |
        v
-V0.5 Chat
+V0.5 Interactive Chat
        |
        v
-V0.6 MCP Client
+V0.6 Skill Manager
        |
        v
-V0.7 Agent Runtime
+V0.7 Context & File Input
        |
        v
-V0.8 AI Infra Assistant
+V0.8 MCP Client
+       |
+       v
+V0.9 Agent Runtime
+       |
+       v
+V1.0 AI Infra Assistant
 ```
 
-MCP 和 Agent 是架构变化较大的阶段，应独立设计和验收。
+Chat 与 Skill Manager 可以在 Model Registry 稳定后并行开发，但 Chat 的模型选择必须复用 Model Registry，不能另建一套模型解析逻辑。Skill 安装与 Skill 执行必须分离；V0.6 不依赖 Agent Runtime。
+
+每个阶段完成后更新 `PROGRESS.md`、`README.md` 和 `CHANGELOG.md`，不得仅因路线图存在就标记为已实现。
 
 ---
 
-## 17. AI Agent 开发工作流程
+## 18. AI Agent 开发工作流程
 
 开始任务前：
 
@@ -1181,7 +1342,7 @@ MCP 和 Agent 是架构变化较大的阶段，应独立设计和验收。
 
 ---
 
-## 18. 文档职责
+## 19. 文档职责
 
 项目文档各自承担不同职责。
 
@@ -1199,7 +1360,7 @@ MCP 和 Agent 是架构变化较大的阶段，应独立设计和验收。
 
 ---
 
-## 19. 最重要的项目原则
+## 20. 最重要的项目原则
 
 1. Kraken LLM 是一个面向 AI Infra 工程师的 AI 工程助手。
 2. 优先直连模型厂商官方 API。

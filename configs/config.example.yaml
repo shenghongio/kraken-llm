@@ -29,6 +29,11 @@ providers:
 
 # 模型声明。name 必须在全局唯一（重名会在启动时被拒绝）。
 # 不要在模型里写 default 字段——默认模型只由顶层 default_model 决定。
+#
+# V0.4 起三个字段分离（model / capabilities 均可留空，留空自动回退）：
+#   name          CLI 使用的别名（-m 指定、models 展示）
+#   model         实际发给厂商 API 的模型标识，留空回退到 name
+#   capabilities  能力引用键，留空回退到 model
 models:
   - name: gpt-4o
     provider: openai
@@ -36,9 +41,12 @@ models:
   - name: doubao-seed-1-6-250615
     provider: ark
 
-  # Gemini 的模型名写裸名即可，代码内部会拼接 /models/{name}:generateContent。
-  # - name: gemini-3.5-flash-lite
+  # Gemini 的别名与 API Model ID 分离示例：
+  # CLI 用 -m gemini-flash，实际请求发送 gemini-2.5-flash。
+  # - name: gemini-flash
   #   provider: gemini
+  #   model: gemini-2.5-flash
+  #   capabilities: gemini-2.5-flash
 
 # 全局请求参数，对所有模型生效。
 request:

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/shenghongio/kraken-llm/internal/model"
 )
 
 // runApp 用内存 buffer 跑一次 CLI，返回退出码与全部输出。
@@ -488,5 +490,32 @@ func TestAskNonStreamTruncationNotice(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "截断") {
 		t.Errorf("stderr should warn about truncation, got %q", stderr)
+	}
+}
+
+// TestValidateCapabilities 验证能力校验：unsupported 拦截、supported/未使用放行。
+func TestValidateCapabilities(t *testing.T) {
+	caps := &model.Capabilities{Params: map[string]model.Capability{
+		model.ParamSystemInstruction: model.CapUnsupported,
+		model.ParamStream:            model.CapSupported,
+	}}
+	// 明确不支持 + 显式使用：拦截并报错
+	if err := validateCapabilities(caps, "m", true, false); err == nil {
+		t.Error("expected error for unsupported system instruction")
+	}
+	// 明确支持 + 显式使用：放行
+	if err := validateCapabilities(caps, "m", false, true); err != nil {
+		t.Errorf("unexpected error for supported stream: %v", err)
+	}
+	// 能力不支持但未显式使用：不拦截
+	if err := validateCapabilities(caps, "m", false, false); err != nil {
+		t.Errorf("unexpected error for unused params: %v", err)
+	}
+}
+
+// TestValidateCapabilitiesNil 验证 nil 能力视为全部 unknown，放行不报错。
+func TestValidateCapabilitiesNil(t *testing.T) {
+	if err := validateCapabilities(nil, "m", true, true); err != nil {
+		t.Errorf("unexpected error for nil capabilities: %v", err)
 	}
 }
