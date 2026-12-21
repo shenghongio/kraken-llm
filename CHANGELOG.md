@@ -7,6 +7,33 @@
 
 ## [Unreleased]
 
+## [0.3.0]
+
+可观测性：V0.3 主题是把「单次请求发生了什么」变成一行可读的观测记录。
+
+### 新增
+
+- `kraken version` 子命令，输出构建版本号（默认 `dev`，可 `-ldflags` 覆盖）
+- `-v` 从「只显示 token 用量」扩展为完整观测行，写入 stderr：
+  `provider` / `model` / `ts` / `ttft` / `elapsed` / `status` /
+  `input` / `output` / `total`
+- TTFT（首段非空文本到达耗时），仅流式输出，
+  用独立布尔标记首段，避免 0 值歧义
+- 非流式路径的结束原因截断提示，与流式一致（`isTruncated` 统一判断）
+
+### 变更
+
+- 构建产物统一输出到 `bin/`，构建前自动清理同名旧产物；`bin/` 已排除出 git
+- Makefile `fmt` 与 `fmt-check` 统一使用 gofmt，
+  消除「检查报错但格式化修不掉」的不一致
+
+### 工程
+
+- 观测逻辑抽成 `requestRecord` 结构，`Verbose` 在创建记录时注入一次，
+  后续不再重复传参
+- CLI 新增 4 个测试：`version`、非流式 `-v` 观测行、流式 `ttft`、
+  非流式截断提示
+
 ## [0.2.0]
 
 流式输出：V0.2 主题是把「等完整回复」改为「边收边打」。

@@ -107,6 +107,30 @@ func TestAskUnknownModel(t *testing.T) {
 	if !strings.Contains(out, "not found") {
 		t.Fatalf("expected not found hint, got %q", out)
 	}
+	// config 与 model 包的错误文本已自带 "config:" 类别前缀，
+	// CLI 若再叠一层会输出 "config: config:"，这里固化只有一层。
+	if strings.Contains(out, "config: config:") {
+		t.Errorf("duplicated category prefix: %q", out)
+	}
+	if !strings.Contains(out, "ask: config:") {
+		t.Errorf("expected single category prefix, got %q", out)
+	}
+}
+
+// TestErrorPrefixNoGlue 验证程序名前缀与子命令之间不粘连。
+// 早期前缀为 "kraken llm"，与 "ask: ..." 拼接后输出 "kraken llmask:"，
+// 两个词粘成一个不存在的单词。
+func TestErrorPrefixNoGlue(t *testing.T) {
+	code, out := runApp(t, "chat")
+	if code != exitUsage {
+		t.Fatalf("expected usage exit code, got %d", code)
+	}
+	if !strings.HasPrefix(out, "kraken: ") {
+		t.Errorf("expected prefix %q, got %q", "kraken: ", out)
+	}
+	if strings.Contains(out, "llmask") {
+		t.Errorf("program name glued with subcommand: %q", out)
+	}
 }
 
 // TestAskMissingAPIKey 验证缺少密钥时在发请求前报错，且提示所需环境变量。
@@ -201,6 +225,21 @@ providers:
 models:
   - name: ark-doubao
     provider: ark
+`
+}
+
+// openaiConfig 生成一份指向给定 baseURL 的非流式 OpenAI 配置。
+// 与 sseConfig 同理：mock 服务器 URL 通过 base_url 注入，无需真实凭据。
+func openaiConfig(baseURL string) string {
+	return `
+default_model: gpt-4o
+providers:
+  openai:
+    base_url: ` + baseURL + `
+    api_key: test-key
+models:
+  - name: gpt-4o
+    provider: openai
 `
 }
 
@@ -350,5 +389,104 @@ func TestAskStreamCanceled(t *testing.T) {
 	}
 	if got := strings.TrimSpace(stdout); got != "x" {
 		t.Errorf("stdout = %q, want x", got)
+	}
+}
+
+// TestVersionCommand 验证 version 子命令输出构建版本号并加以成功码退出
+func TestVersionCommand(t *testing.T) {
+	code, out := runApp(t, "version")
+	if code != exitOK {
+		t.Fatalf("expected ok exit code %d, got %d", exitOK, code)
+	}
+	// 未用 -ldflags覆盖时，Version 默认 "dev"
+	if !strings.Contains(out, "kraken: dev") {
+		t.Fatalf("expected kraken version output, got %q", out)
+	}
+}
+
+// TestAskVerboseRecord 校验非流式 -v 时在 stderr 输出完整观测行，
+// 包含 provider/model/ts/elapsed/status/input/output/total，且不含 ttft。
+func TestAskVerboseRecord(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"content":"你好"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`))
+	}))
+	defer srv.Close()
+
+	cfg := writeConfig(t, openaiConfig(srv.URL))
+	code, stdout, stderr := runAppSplit(t, "ask", "-v", "-c", cfg, "hi")
+
+	if code != exitOK {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
+	}
+	if got := strings.TrimSpace(stdout); got != "你好" {
+		t.Errorf("stdout = %q, want 你好", got)
+	}
+	// 观测行字段完整，且用量数值与上游一致。
+	for _, want := range []string{"provider=openai", "model=gpt-4o", " ts=", " elapsed=", " status=ok", " input=3", " output=4", " total=7"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q, got %q", want, stderr)
+		}
+	}
+	// 非流式不得输出 ttft 字段。
+	if strings.Contains(stderr, "ttft=") {
+		t.Errorf("non-stream must not output ttft, got %q", stderr)
+	}
+	// 观测行只进 stderr，不污染 stdout。
+	if strings.Contains(stdout, "total=") {
+		t.Error("observability must not leak into stdout")
+	}
+}
+
+// TestAskStreamVerboseHasTTFT 校验流式 -v 时观测行包含 ttft 字段，
+// 表示首段非空文本到达的耗时。
+func TestAskStreamVerboseHasTTFT(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`data: {"choices":[{"delta":{"content":"ok"},"index":0}]}` + "\n\n"))
+		w.Write([]byte(`data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}` + "\n\n"))
+		w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := writeConfig(t, sseConfig(srv.URL))
+	code, stdout, stderr := runAppSplit(t, "ask", "--stream", "-v", "-c", cfg, "hi")
+
+	if code != exitOK {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
+	}
+	if got := strings.TrimSpace(stdout); got != "ok" {
+		t.Errorf("stdout = %q, want ok", got)
+	}
+	// 流式观测行必须带 ttft 与 status=ok。
+	if !strings.Contains(stderr, " ttft=") {
+		t.Errorf("stream must output ttft, got %q", stderr)
+	}
+	if !strings.Contains(stderr, " status=ok") {
+		t.Errorf("stream record missing status=ok, got %q", stderr)
+	}
+}
+
+// TestAskNonStreamTruncationNotice 校验非流式 finish_reason=length 时
+// 在 stderr 给出截断提示，且正文仍正常输出。
+func TestAskNonStreamTruncationNotice(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"content":"半截"},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`))
+	}))
+	defer srv.Close()
+
+	cfg := writeConfig(t, openaiConfig(srv.URL))
+	code, stdout, stderr := runAppSplit(t, "ask", "-c", cfg, "hi")
+
+	if code != exitOK {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
+	}
+	if got := strings.TrimSpace(stdout); got != "半截" {
+		t.Errorf("stdout = %q, want 半截", got)
+	}
+	if !strings.Contains(stderr, "截断") {
+		t.Errorf("stderr should warn about truncation, got %q", stderr)
 	}
 }

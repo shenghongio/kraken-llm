@@ -1,0 +1,303 @@
+# Kraken LLM 开发进度与决策记录
+
+> 更新于 2026-12-21，分支 `dev/v0.3`，工作区含 V0.3 可观测性改动（尚未提交）。
+> 本文档记录各阶段已完成内容、过程中遗漏或踩到的问题、以及待决策事项。
+
+---
+
+## 一、当前状态总览
+
+| 项 | 状态 |
+|---|---|
+| 分支 | `dev/v0.3`（自 `dev/v0.2` 切出，尚未提交/推送） |
+| 工作区 | 含 V0.3 可观测性改动（待提交） |
+| 格式 / 静态检查 | `gofmt -l .` 无输出，`go vet ./...` 通过 |
+| 测试 | 7 个包全部通过，共 90 个测试函数 |
+| 依赖 | 仅 `gopkg.in/yaml.v3`（最小依赖） |
+| 工具链 | mise 固定 Go 1.27.1（`mise.toml`） |
+| 生产代码规模 | 约 1427 行（9 个文件） |
+
+### 提交历史
+
+| 提交 | 说明 |
+|---|---|
+| `6a4377a` | fix: 修正错误输出前缀粘连与取消提示 |
+| `08f79c1` | feat: V0.2 流式输出与 Gemini provider |
+| `1dba111` | feat: Kraken LLM V0.1 最小可用闭环 |
+
+### 测试分布
+
+| 包 | 测试数 | 说明 |
+|---|---|---|
+| `internal/cli` | 22 | 子命令、退出码、stdout/stderr 分流、流式输出、观测行、截断提示、version |
+| `internal/config` | 18 | 加载、校验、密钥解析、敏感字段 |
+| `internal/model` | 3 | 模型解析与回退 |
+| `internal/provider` | 2 | 共享工具（截断） |
+| `internal/provider`（SSE） | 8 | SSE 解析边界 |
+| `internal/provider/gemini` | 20 | 非流式 + 流式 |
+| `internal/provider/openai` | 17 | 非流式 + 流式（含 ark） |
+
+---
+
+## 二、阶段完成记录
+
+### 阶段 0：项目设计与规范
+
+- 落定 `AGENTS.md` 设计准则，作为全程开发依据。
+- `go.mod` 初始化，依赖最小化。
+
+### 阶段 1：V0.1 最小可用闭环（提交 `1dba111`）
+
+**已完成**
+
+| 能力 | 实现 |
+|---|---|
+| 配置加载 | `internal/config`：YAML 解析、`default_model`、provider 块、模型列表 |
+| 密钥解析 | 环境变量优先，配置内 `api_key` 兜底；启动期强制校验 |
+| 模型解析 | `internal/model`：按名查表，未命中直接报错，不回退默认 |
+| Provider 抽象 | `internal/provider`：最小 `Generate` 接口，不做强制统一层 |
+| OpenAI 兼容 | `internal/provider/openai`：OpenAI 官方与火山方舟共用一份实现 |
+| CLI | 子命令 `ask` / `models` / `help`，退出码 `0/1/2` 语义化 |
+| 输出分流 | 正文走 stdout，诊断走 stderr，可管道 |
+| 工程化 | Makefile：`fmt`/`check`/`build`/`armlinux`/`armlinux32`，`CLEAR=1` 显式清缓存，交叉编译 |
+| 文档 | README、CHANGELOG、`configs/config.example.yaml` |
+
+**阶段内修复的问题**
+
+1. **`make build` 未走 Makefile 目标** —— 改为 Makefile 驱动，补详细编译日志。
+2. **交叉编译缺少平台参数** —— 增加 `armlinux` / `armlinux32` 目标覆盖 linux/arm64 与 ARMv7。
+3. **缓存清理语义不清** —— 未做「每次 build 都清缓存」，改为 `CLEAR=1` 显式开关。
+4. **配置文件读取路径不透明** —— 明确 `-c` 参数与默认路径，文档补 Gemini 配置示例。
+5. **豆包 REST API 有三套端点**（`responses` / `chat` / `messages`）—— 明确只采用 OpenAI 兼容的 `/chat/completions`。
+6. **`default_model` 不存在时行为** —— 顶层 `default_model` 为必填项，缺失即启动报错；指定但不存在同样报错（与 `config.Validate` 实现一致）。
+
+**阶段内遗漏**
+
+| 遗漏 | 影响 | 后续处理 |
+|---|---|---|
+| 非流式响应未记录耗时 | 无法判断慢在哪 | 见 §三 D1 |
+| `Response` 无 provider 字段回传 | `-v` 看不到是哪个 provider | V0.3 追踪补齐 |
+| 无缓存机制 | 重复请求全量计费 | 设计上刻意不做 |
+
+### 阶段 2：V0.2 流式输出与 Gemini（提交 `08f79c1`）
+
+**已完成**
+
+| 能力 | 实现 |
+|---|---|
+| 流式契约 | `StreamEvent` / `Stream`（`Recv`/`Close`）/ `StreamingProvider`，与 `Provider` 解耦 |
+| SSE 解析器 | `internal/provider/sse.go`：注释行、多行 data、空事件、残留尾段、`[DONE]` 透传 |
+| Gemini 接入 | 非流式 `:generateContent` + 流式 `:streamGenerateContent?alt=sse` |
+| Gemini 密钥 | 走 `x-goog-api-key` 请求头，不进 URL |
+| OpenAI 兼容流式 | `stream: true` + `stream_options.include_usage`，覆盖 OpenAI 官方与 ark |
+| `[DONE]` 处理 | 转换为 `io.EOF`，不当作解析错误 |
+| 用量采集 | 流式末段 `usage` 回填，`-v` 打印到 stderr |
+| CLI `--stream` | 类型断言探测 `StreamingProvider`，逐段 `Fprint` 输出 |
+| 中断处理 | context 取消、Ctrl+C 可中断，`defer` 保证 `Close` |
+| 截断提示 | `finishReason` 非 `STOP`（大小写不敏感）时告警 |
+| 文档 | CHANGELOG 增 `[0.2.0]`，README 增流式章节 |
+
+**阶段内修复的问题**
+
+1. **接口签名写错** —— `OpenStream` 参数误写 `token string`，修正为 `req *Request`。
+2. **字段名拼写错误** —— `StreamEvent.Test` → `Text`。
+3. **语法笔误** —— `[]bytes(...)` → `[]byte(...)`。
+4. **常量名拼写** —— `maxSSELinsSize` → `maxSSELineSize`。
+5. **URL 缺斜杠** —— `/modelsgemini-...` → `/models/gemini-...`，否则 404。
+6. **`finishReason` 大小写不一致** —— Gemini 返回 `STOP`，OpenAI 返回 `stop`，统一转大写比较，避免误报截断。
+7. **流式实现代码漏写** —— 类型断言失败报 `provider ark does not support streaming`，补全 `openai.go` 流式代码后解决。
+8. **流式输出每段独占一行** —— `Fprintln` 误用（注释写「不加换行」但代码加），改为 `Fprint`。此前被误判为「模型输出格式」。
+9. **过期注释** —— `openai.go` 写着「流式能力属 V0.2，本版刻意不实现」，而流式正在同文件实现。
+10. **注释字段名笔误** —— `choices[0].data.content` → `delta.content`。
+11. **文件末尾缺换行** —— `gofmt -l` 报错，`gofmt -w` 补上。
+
+**阶段内遗漏**
+
+| 遗漏 | 影响 | 后续处理 |
+|---|---|---|
+| 流式无 TTFT（首字节延迟）统计 | 无法区分「建连慢」与「生成慢」 | 见 §三 D1 |
+| 无 provider 名称回显 | `-v` 只显示 model | 见 §三 D1 |
+| 无 `status` 字段 | 无法统计成功率 | 见 §三 D1 |
+| 无请求时间戳 | 无法做「按日用量」统计 | 见 §三 D1 |
+| 不支持流式的分支不可达 | 已删除 `TestAskStreamUnsupportedProvider` | 记录在案，无需处理 |
+
+### 阶段 3：错误输出体系修正（提交 `6a4377a`）
+
+**已完成**
+
+| 修复 | 说明 |
+|---|---|
+| `kraken llmask` | 前缀 `"kraken llm"` 与 `"ask: ..."` 拼接丢空格，改为 `"kraken: "` |
+| `canceled context canceled` | 取消提示只写一次原因 |
+| Ctrl+C 提示粘连正文 | 中断分支补 `Fprintln(Stdout)` |
+| 流式 `-v` 打出字面量 `\n` | `"\\n"` → `"\n"` |
+| 截断提示冗余模型名 | 去掉，类别改 `ask: warn:` |
+| close 失败降级为警告 | `ask: warn: failed to close stream` |
+| 错误类别前缀 | provider 类由 CLI 加；config 类由底层包自带，**只在一处产生** |
+
+**阶段内踩到的坑**
+
+1. **双前缀 `ask: config: config:`** —— 第一版在 CLI 手工加 `config:`，但 `config` 与 `model` 包的错误文本已自带该前缀。**单元测试未发现**（只断言退出码），靠真实冒烟才暴露。已补断言固化。
+
+### 阶段 4：V0.3 可观测性（分支 `dev/v0.3`，未提交）
+
+**已完成**
+
+| 能力 | 实现 |
+|---|---|
+| 观测记录 | `requestRecord` 单轮观测数据 + `finish`/`markFirstText` 链式，计时全在 CLI 层，provider 包未动 |
+| 观测行输出 | `-v` 写 stderr：`provider` / `model` / `ts` / `ttft` / `elapsed` / `status` / `input` / `output` / `total` |
+| TTFT | 仅流式输出，独立布尔 `HasTTFT` 标记首段非空文本，非流式不输出该字段 |
+| 三态状态 | `ok` / `error` / `cancelled` 字符串，不引入枚举（D2 保持开放） |
+| `version` 子命令 | 输出 `kraken: <version>`，默认 `dev`，可 `-ldflags` 覆盖 |
+| 非流式截断提示 | `isTruncated` 统一判断流式与非流式结束原因 |
+| 构建产物管理 | 统一输出到 `bin/`，构建前自动清理同名旧产物，`bin/` 已排除出 git |
+| 工具链一致 | Makefile `fmt` / `fmt-check` 统一 gofmt，修复「检查与格式化范围不一致」 |
+
+**阶段内修复的问题**
+
+1. **字段名拼写** —— `TotalTolens` → `TotalTokens`、`outbut` → `output`。
+2. **观测字段命名不一致** —— `start` 与 D1 的 `ts` 不统一，统一为 `ts`。
+3. **`-v` 描述过时** —— usage 仍写「print token usage」，改为「print request observability」。
+4. **`--stream (Gemini only)` 过时** —— V0.2 已支持 OpenAI/ark 流式，去掉限定。
+5. **截断提示文案不一致** —— 流式与非流式统一为全角逗号。
+6. **分支与文档不同步** —— 切 `dev/v0.3` 后更新分支记录与路线图状态。
+
+**阶段内新增测试**
+
+- `TestVersionCommand`、`TestAskVerboseRecord`、`TestAskStreamVerboseHasTTFT`、`TestAskNonStreamTruncationNotice`。
+
+---
+
+## 三、待决策事项
+
+### D1. 追踪与用量统计的实现范围（已决策：选 A）
+
+**决策（2026-12-18）：选 A。** `-v` 在现有统计行上追加 `provider` / `ts` / `ttft` / `elapsed` / `status`，计时统一在 CLI 层，不改动 `provider` 包任何结构。
+
+A 的最终范围（已锁定）：
+
+| 项 | 决定 |
+|---|---|
+| 输出开关 | 仍由 `-v` 控制，不做默认常开 |
+| 输出位置 | 仅 stderr，改写现有那一行，不新增行、不新增 flag |
+| 新增字段 | `provider` / `ts` / `ttft` / `elapsed` / `status` |
+| TTFT | 仅流式输出；非流式不出现该字段（不填 0） |
+| TTFT 判定 | 流式循环中 `recv.Text != ""` 首次命中，用独立布尔 + 时间戳 |
+| Status | 三态字符串 `ok` / `error` / `cancelled`，本版不引入枚举（D2 仍开放） |
+| 实现拆分 | 抽成单轮 `recordRequest(...)` 函数，便于 V0.5 `chat` 每轮复用，避免计时逻辑重复 |
+| 明确不做 | JSONL、`~/.kraken/usage.jsonl` 落库、`kraken usage` 子命令、TTY 默认开（均按 AGENTS.md §6.3） |
+
+**连同 V0.3 一并处理的已声明缺口**（已决策：并入）：
+
+- `kraken version` 子命令（AGENTS.md §3/§15 与 README 已声明，代码缺失）。
+- 非流式路径的 `FinishReason` 截断提示（流式已有，非流式目前直接输出正文、不检查）。
+
+**未选方案保留记录**
+
+| 选项 | 内容 | 未被选原因 |
+|---|---|---|
+| B | A + `--trace` 单行 JSON 输出 | 当前无机器消费场景，且处在 §6.3 边界；A 的字段结构可直接复用于 B，属后续增量 |
+| C | B + `~/.kraken/usage.jsonl` 落库 + `kraken usage` 子命令 | 与 AGENTS.md §6.3 直接冲突，需独立版本评估 |
+
+**已形成的设计判断**
+
+- 计时**统一在 CLI 层**做，不给 `provider.Response` 加 `Duration` 字段。理由：`time.Now()` 属观测职责，provider 只负责协议翻译；且流式下「耗时」有 TTFT 与 total 两种含义，单一 `Duration` 必然歧义。
+- TTFT（首段文本到达时间）比总耗时更有价值，应优先采集。
+- 交互式对话（V0.5）后续实现：新包承载多轮循环，复用 `Request.Messages` 累积历史，流式时需累积本轮 assistant 全文；会话持久化用 `~/.kraken/sessions/*.json`，不引 SQLite、不引 TUI，且每轮复用同一 `recordRequest` 输出统计。
+
+### D2. 错误类别的实现方式
+
+现状是**字符串约定**（`ask: config:` / `ask: provider:` / `ask: warn:`），编译器不保证。
+
+| 选项 | 内容 | 评价 |
+|---|---|---|
+| 保持现状 | 字符串前缀 | 简单，但新增调用点易漏标 |
+| 引入 `ErrorKind` 枚举 | 跨包改造 `error` 契约 | 类型安全，属架构调整，建议与 D1 合并考虑 |
+
+**关联**：D1 的 `status` 字段本质就是错误类别。D1 已决定 V0.3 先写三态字符串 `ok/error/cancelled`，**不引入枚举**；枚举化保留为后续独立评估项。
+
+### D3. V0.2 是否合并到 master
+
+| 选项 | 说明 |
+|---|---|
+| 本地合并 | `git merge --no-ff dev/v0.2`，保留分支历史 |
+| GitLab MR | 有变更记录与 review，团队仓库推荐 |
+
+### D4. V0.3 主题选择
+
+| 候选 | 内容 | 复杂度 |
+|---|---|---|
+| **可观测性** | D1 的追踪落地 | 中 |
+| 上下文文件 | `kraken ask -f main.go "解释这个函数"` | 低 |
+| 多轮会话 | `kraken chat` 交互模式 | 中 |
+| MCP 工具调用 | 接入 MCP 协议 | 高 |
+| Agent 模式 | 多步规划与工具编排 | 高 |
+
+**倾向**：先做「可观测性」（承接 D1），再做「上下文文件」（低复杂度、立刻改善日常使用）。MCP 与 Agent 会显著改变架构，值得单独版本周期。
+
+### D5. `make check` 的工具链绑定方式
+
+现状：Makefile 用裸 `gofmt`/`go`，依赖 shell `PATH`。当前 shell 中不含 mise 管理的 Go 1.27.1，直接 `make check` 会失败，需 `mise exec go@1.27.1 -- make check`。
+
+| 选项 | 说明 |
+|---|---|
+| `mise activate zsh` 写入 `~/.zshrc` | 永久生效，推荐 |
+| Makefile 内改用 `mise exec` 包装 | 不依赖用户 shell 配置，但 Makefile 与 mise 耦合 |
+| 保持现状并文档注明 | 成本最低 |
+
+---
+
+## 四、已知限制（设计上有意为之）
+
+| 限制 | 依据 |
+|---|---|
+| 不做第三方聚合服务，只直连官方 API | 用户明确要求 |
+| 不做统一抽象层，各 provider 内部消化协议差异 | 简单优先 |
+| 依赖仅 `yaml.v3` | 最小依赖 |
+| 流式中断后已输出内容不回滚 | 设计选择，已写入 CHANGELOG |
+| 无缓存 | 避免隐式行为，简单优先 |
+| 无 MCP / Agent Runtime | V0.2 明确不做 |
+
+---
+
+## 五、安全与仓库卫生核查
+
+| 项 | 状态 |
+|---|---|
+| `config.yaml` 被 `.gitignore` 排除 | 未被跟踪 |
+| 编译产物 `/kraken` 被排除 | 未被跟踪 |
+| 密钥仅经请求头传递（Gemini `x-goog-api-key`） | 有测试断言 |
+| 密钥不出现在 URL query | 有测试断言 |
+| 错误信息不打印密钥 | 无相关代码路径 |
+| `sessions/`、`*.log` 已排除 | 已排除 |
+
+---
+
+## 六、下一步建议
+
+1. **提交本次文档一致性修订**（`AGENTS.md` / `PROGRESS.md`），固定文档基线。
+2. **D1 已决策为 A**（含 `version` 与非流式截断提示），下一步在新分支 `dev/v0.3` 实施。
+3. **决策 D2**（错误类别）：V0.3 先写三态字符串，枚举化仍待定。
+4. **决策 D3**（合并方式），将 `dev/v0.2` 合入 `master`。
+5. **决策 D5**（工具链绑定），避免 `make check` 在日常使用中静默失效。
+6. V0.3 按 D1 的 A 范围实现；V0.5 再进入交互式对话设计。
+
+---
+
+## 七、审查结论（2026-12-18）
+
+对照代码逐项核实后的结论，作为后续开发的基线：
+
+| 分类 | 内容 |
+|---|---|
+| 已实现可用 | 配置加载与启动期校验、环境变量优先密钥、OpenAI/Ark/Gemini 非流式、SSE 共享解析、流式输出与 `--stream`、`-v` token 用量、`models`、`help`、退出码 `0/1/2`、错误类别前缀 |
+| 部分实现 | ① 截断提示仅流式路径有，非流式未检查 `FinishReason`；② `Temperature` 字段已存在但 CLI 无入口；③ 错误类别为字符串约定（D2） |
+| 未实现 | `version` 子命令、任何请求可观测性（Provider/TTFT/Elapsed/Status/Timestamp）、`-f` 文件上下文、`chat`/`sessions`、MCP、Tool Calling、Agent |
+| 规划中 | V0.3 Observability、V0.4 Context、V0.5 Chat、V0.6 MCP、V0.7 Agent、V0.8 AI Infra 场景 |
+
+架构兼容性判断：
+
+- 现有 `Message` / `Request.Messages` 已支持多消息，多轮对话与上下文组装可复用，无需改动 Provider 协议层。
+- 后续扩展存在两处需随版本增量处理：`Role` 缺少 `tool`/`system`（供 Tool Calling、Agent 回填使用），`Response` 缺少 `ToolCalls` 字段；本阶段不提前添加。
+- 风险点：CLI 目前是单体，承载 Chat/MCP 前需在 V0.4–V0.5 抽离 Application 层职责。
