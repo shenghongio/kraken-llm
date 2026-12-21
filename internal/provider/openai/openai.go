@@ -69,6 +69,36 @@ type chatRequest struct {
 	Stream bool `json:"stream,omitempty"`
 	// StreamOptions 让上游在流末尾附带usage
 	StreamOptions *streamOptions `json:"stream_options,omitempty"`
+	// Params 是 Provider 级透传参数（如 reasoning_effort / thinking / service_tier），
+	// 序列化时由 MarshalJSON 平铺到 body 顶层。
+	Params map[string]string `json:"-"`
+	// TopP 是核采样参数；OpenAI 协议无 top_k，故此处不加 TopK。
+	TopP float64 `json:"top_p,omitempty"`
+}
+
+// MarshalJSON吧Params 平铺到请求体顶层，与股东字段合并，
+// 固定字段优先: Params中与固定字段同名的键会被跳过.
+// 避免透传覆盖 model / max_tokens 等核心字段。
+func (r *chatRequest) MarshalJSON() ([]byte, error) {
+	type alias chatRequest //别名不携带方法，避免递归调用自身
+	base, err := json.Marshal(alias(*r))
+	if err != nil {
+		return nil, err
+	}
+	if len(r.Params) == 0 {
+		return base, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(base, &m); err != nil {
+		return nil, err
+	}
+	for k, v := range r.Params {
+		if _, exists := m[k]; exists {
+			continue
+		}
+		m[k] = v
+	}
+	return json.Marshal(m)
 }
 
 // streamOptions 是流式请求的附加选项
@@ -177,6 +207,8 @@ func (o *OpenAI) buildRequest(req *provider.Request, stream bool) (*chatRequest,
 		Model:       o.Model,
 		MaxTokens:   req.MaxTokens,
 		Temperature: req.Temperature,
+		TopP:        req.TopP,
+		Params:      req.Params,
 	}
 	// 流式时必须显式请求用量，否则末尾不带 usage，无法统计 token。
 	if stream {

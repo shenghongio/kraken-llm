@@ -18,6 +18,11 @@ type Model struct {
 	ModelID      string
 	Capabilities string
 	Provider     string
+	Temperature  *float64
+	MaxTokens    *int
+	TopP         *float64 // 核采样，跨厂商
+	TopK         *int     // 仅 Gemini，OpenAI 忽略
+	Params       map[string]string
 }
 
 // FromConfig 把配置层的模型声明转换为运行期模型列表。
@@ -39,6 +44,11 @@ func FromConfig(models []config.ModelConfig) []Model {
 			ModelID:      modelID,
 			Capabilities: capRef,
 			Provider:     m.Provider,
+			Temperature:  m.Temperature,
+			MaxTokens:    m.MaxTokens,
+			TopP:         m.TopP,
+			TopK:         m.TopK,
+			Params:       m.Params,
 		})
 	}
 	return out

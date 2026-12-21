@@ -26,6 +26,31 @@ type ProviderConfig struct {
 	BaseURL string `yaml:"base_url"`
 }
 
+// ParamSpecConfig 是 capabilities 里单个参数的定义，支持两种 YAML 写法：
+//
+//	标量：temperature: unsupported                        （简写三态）
+//	映射：reasoning_effort: {values: [...], default: medium}
+type ParamSpecConfig struct {
+	State   string   `yaml:"state"`
+	Value   []string `yaml:"values"`
+	Default string   `yaml:"default"`
+}
+
+// UnmarshalYAML 区分标量与映射两种形态，让简写与完整写法可以混用
+func (p *ParamSpecConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		p.State = node.Value
+		return nil
+	}
+	type raw ParamSpecConfig // 用别名避免递归调用自身
+	var r raw
+	if err := node.Decode(&r); err != nil {
+		return err
+	}
+	*p = ParamSpecConfig(r)
+	return nil
+}
+
 // ModelConfig 是配置文件中一条模型声明。
 // 默认模型只由顶层 default_model 决定，此处刻意不设 default 字段，
 // 避免两套机制并存导致配置与实际行为不一致。
@@ -38,6 +63,17 @@ type ModelConfig struct {
 	Model        string `yaml:"model"`
 	Capabilities string `yaml:"capabilities"`
 	Provider     string `yaml:"provider"`
+	// Temperature / MaxTokens 是跨厂商通用参数，用指针区分「声明」与「未声明」：
+	// 未声明回落全局 request 配置；声明了则按此发送并参与三态校验。
+	Temperature *float64 `yaml:"temperature"`
+	MaxTokens   *int     `yaml:"max_tokens"`
+	// Params 是 Provider 级参数（如 reasoning_effort / thinking / service_tier），
+	// 键为参数名，由 Provider 认识并映射到自家 body；能力表据此做取值校验。
+	Params map[string]string `yaml:"params"`
+	// TopP / TopK 是数值采样参数，和 temperature 一样用指针区分「声明」与「未声明」。
+	// TopP 跨厂商通用（OpenAI 与 Gemini 都支持）；TopK 仅 Gemini，OpenAI 侧忽略。
+	TopP *float64 `yaml:"top_p"`
+	TopK *int     `yaml:"top_k"`
 }
 
 // RequestConfig 是全局请求参数，对所有模型生效。
@@ -52,6 +88,9 @@ type Config struct {
 	Providers    map[string]ProviderConfig `yaml:"providers"`
 	Models       []ModelConfig             `yaml:"models"`
 	Request      RequestConfig             `yaml:"request"`
+	// Capabilities 是能力注册表，键为精确 API Model ID，
+	// 值为 参数名 -> ParamSpecConfig（三态 + 取值 + 默认值）。
+	Capabilities map[string]map[string]ParamSpecConfig `yaml:"capabilities"`
 }
 
 // Timeout 返回请求超时。未配置或配置为非正数时回落到默认值，

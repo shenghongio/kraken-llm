@@ -20,7 +20,12 @@ type Request struct {
 	Messages          []Message
 	MaxTokens         int
 	Temperature       float64
+	TopP              float64 // 核采样，0 表示未设置（配合 omitempty 省略）
+	TopK              int     // 仅 Gemini，OpenAI 忽略
 	SystemInstruction string
+	// Params 是 Provider 级参数（如 reasoning_effort / thinking / service_tier），
+	// 由各 Provider 认识并映射到自家 API body；不认识的键报错或忽略。
+	Params map[string]string
 }
 type Usage struct {
 	InputTokens  int

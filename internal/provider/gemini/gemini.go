@@ -67,6 +67,8 @@ type content struct {
 type generationConfig struct {
 	MaxOutputTokens int     `json:"maxOutputTokens,omitempty"`
 	Temperature     float64 `json:"temperature,omitempty"`
+	TopP            float64 `json:"topP,omitempty"` // Gemini 命名 topP
+	TopK            int     `json:"topK,omitempty"` // Gemini 独有
 }
 
 // genRequest 是 :generateContent 的请求体。
@@ -75,6 +77,9 @@ type genRequest struct {
 	Contents          []content         `json:"contents"`
 	SystemInstruction *content          `json:"systemInstruction,omitempty"`
 	GenerationConfig  *generationConfig `json:"generationConfig,omitempty"`
+	// service_tier 是 Gemini 顶层字段（在 generationConfig 之外），
+	// 由 applyParams 从 Params 提取。取值 flex / standard / priority。
+	ServiceTier string `json:"serviceTier,omitempty"`
 }
 
 // genResponse 是 :generateContent 的响应体，只声明本版需要的字段。
@@ -163,6 +168,29 @@ func (g *Gemini) Generate(ctx context.Context, req *provider.Request) (*provider
 	}, nil
 }
 
+// applyParams 把 Provider 级参数（req.Params）路由到 Gemini 的分层结构。
+// Gemini 参数不全是顶层平铺：采样参数在 generationConfig 里，服务档位在顶层，
+// 未来可能还有 thinkingConfig 等新层级。集中在这里路由，
+// 后期新增枚举参数只需在此加一条 case，不用改上层结构。
+// 未知参数报错而非静默忽略——分层协议下盲目平铺会发到错误层级。
+func applyParams(body *genRequest, params map[string]string) error {
+	for k, v := range params {
+		if v == "" {
+			continue
+		}
+		switch k {
+		case "service_tier":
+			body.ServiceTier = v
+		// 后期新增枚举参数在这里加 case，例如：
+		// case "thinking":
+		//     body.ThinkingConfig = &thinkingConfig{...}
+		default:
+			return fmt.Errorf("gemini: unknown param %q", k)
+		}
+	}
+	return nil
+}
+
 // buildBody 吧统一的provider.Request 翻译成Gemini请求体
 // 非流式与流式共用一份构造逻辑，避免两条路径出现字段漂移
 func (g *Gemini) buildBody(req *provider.Request) (*genRequest, error) {
@@ -170,7 +198,13 @@ func (g *Gemini) buildBody(req *provider.Request) (*genRequest, error) {
 		GenerationConfig: &generationConfig{
 			MaxOutputTokens: req.MaxTokens,
 			Temperature:     req.Temperature,
+			TopP:            req.TopP,
+			TopK:            req.TopK,
 		},
+	}
+	// 枚举参数统一由 applyParams路由，替代逐个写死提取
+	if err := applyParams(body, req.Params); err != nil {
+		return nil, err
 	}
 	// 系统提示词走独立字段，不混入对话历史
 	if req.SystemInstruction != "" {

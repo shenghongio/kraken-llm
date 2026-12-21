@@ -1,6 +1,6 @@
 # Kraken LLM 开发进度与决策记录
 
-> 更新于 2026-12-21，分支 `dev/v0.3`，工作区含 V0.3 可观测性与 V0.4 Model Registry 改动（尚未提交）。
+> 更新于 2026-12-21，分支 `dev/v0.4`，工作区含 V0.4 常用参数扩展改动（尚未提交）。
 > 本文档记录各阶段已完成内容、过程中遗漏或踩到的问题、以及待决策事项。
 
 ---
@@ -9,21 +9,26 @@
 
 | 项 | 状态 |
 |---|---|
-| 分支 | `dev/v0.3`（自 `dev/v0.2` 切出，尚未提交/推送） |
-| 工作区 | 含 V0.3 可观测性与 V0.4 Model Registry 改动（待提交） |
-| 格式 / 静态检查 | `gofmt -l .` 无输出，`go vet ./...` 通过 |
-| 测试 | 7 个包全部通过，共 98 个测试函数 |
+| 分支 | `dev/v0.4`（本次常用参数扩展改动尚未提交） |
+| 工作区 | 含 V0.4 常用参数扩展（top_p / top_k / service_tier）与 3 个 bug 修复（待提交） |
+| 格式 / 静态检查 | `make check`（fmt-check → vet → test）全绿 |
+| 测试 | 7 个包全部通过，共 99 个测试函数 |
 | 依赖 | 仅 `gopkg.in/yaml.v3`（最小依赖） |
 | 工具链 | mise 固定 Go 1.27.1（`mise.toml`） |
-| 生产代码规模 | 约 1531 行（10 个文件） |
+| 生产代码规模 | 约 1781 行（10 个文件，含 cmd 入口） |
 
 ### 提交历史
 
 | 提交 | 说明 |
 |---|---|
+| `c111405` | feat: V0.4 Model Registry 基础（别名/API Model ID/能力三态分离） |
+| `fab39fa` | docs: 新增项目总体设计文档 |
+| `971a65a` | feat: V0.3 可观测性与 version 子命令 |
+| `8cac1e0` | docs: 统一文档与代码基线的若干不一致 |
 | `6a4377a` | fix: 修正错误输出前缀粘连与取消提示 |
 | `08f79c1` | feat: V0.2 流式输出与 Gemini provider |
 | `1dba111` | feat: Kraken LLM V0.1 最小可用闭环 |
+| `9980854` | project initial commit |
 
 ### 测试分布
 
@@ -31,7 +36,7 @@
 |---|---|---|
 | `internal/cli` | 24 | 子命令、退出码、stdout/stderr 分流、流式输出、观测行、截断提示、version、能力校验 |
 | `internal/config` | 19 | 加载、校验、密钥解析、敏感字段、Model Registry 字段 |
-| `internal/model` | 8 | 模型解析、别名/API Model ID 分离、能力三态 |
+| `internal/model` | 9 | 模型解析、别名/API Model ID 分离、能力三态、参数取值校验 |
 | `internal/provider` | 2 | 共享工具（截断） |
 | `internal/provider`（SSE） | 8 | SSE 解析边界 |
 | `internal/provider/gemini` | 20 | 非流式 + 流式 |
@@ -139,7 +144,7 @@
 
 1. **双前缀 `ask: config: config:`** —— 第一版在 CLI 手工加 `config:`，但 `config` 与 `model` 包的错误文本已自带该前缀。**单元测试未发现**（只断言退出码），靠真实冒烟才暴露。已补断言固化。
 
-### 阶段 4：V0.3 可观测性（分支 `dev/v0.3`，未提交）
+### 阶段 4：V0.3 可观测性（提交 `971a65a`）
 
 **已完成**
 
@@ -167,7 +172,7 @@
 
 - `TestVersionCommand`、`TestAskVerboseRecord`、`TestAskStreamVerboseHasTTFT`、`TestAskNonStreamTruncationNotice`。
 
-### 阶段 5：V0.4 Model Registry 基础（分支 `dev/v0.3`，未提交）
+### 阶段 5：V0.4 Model Registry 基础（提交 `c111405`）
 
 **已完成**
 
@@ -196,6 +201,39 @@
 
 - 向注册表填充真实模型能力条目（当前为空，全部 unknown）。
 - `MaxTokens`/`Temperature` 参数校验（需先明确默认值语义，见 §三 D6）。
+
+---
+
+### 阶段 6：V0.4 常用参数扩展（分支 `dev/v0.4`，未提交）
+
+**已完成**
+
+| 能力 | 实现 |
+|---|---|
+| 数值采样参数 | `top_p` / `top_k` 与 `temperature` 同层处理，走独立结构体字段（config → model → provider → cli → Provider 透传）；`top_p` 跨厂商，`top_k` 仅 Gemini |
+| 枚举参数路由 | `service_tier` 等枚举参数走 `params` 透传：OpenAI 侧 `MarshalJSON` 平铺到顶层，Gemini 侧新增 `applyParams` 集中路由到 `serviceTier` 顶层字段 |
+| 能力校验 | 新增 `top_p` / `top_k` / `service_tier` 参数常量，请求发送前对 `top_p` / `top_k` 做三态拦截，枚举参数走 `Capabilities.Validate` 取值校验 |
+
+**参数分层约定**
+
+- 数值采样参数（`temperature` / `top_p` / `top_k` / `max_tokens`）是有界通用集合，走独立字段保类型安全（`params` 是 `map[string]string`，数值入参在 OpenAI 平铺时会发成字符串导致 400）。
+- 枚举参数（`reasoning_effort` / `thinking` / `service_tier`）因厂商而异、可能无限增长，走 `params` 透传，换模型只改 config.yaml 与能力表，不改 Go 代码。
+- Gemini 参数分层（`generationConfig` 嵌套 + 顶层字段）在包内消化，`applyParams` 是唯一路由点，后期新增枚举参数只加一条 case。
+
+**阶段内修复的问题**
+
+1. **`ParamSpecConfig` YAML tag 单复数不匹配** —— `value` 改为 `values`，映射写法（`{values: [...]}`）的取值此前被静默丢弃。
+2. **`ParamSpecConfig.UnmarshalYAML` 判断反了** —— `!=` 改为 `==`，标量简写（`temperature: unsupported`）此前走错分支。
+3. **OpenAI `MarshalJSON` 平铺条件反了** —— `!exists` 改为 `exists`，Params 此前不仅不平铺，反而覆盖固定字段。
+
+**阶段内新增测试**
+
+- model：`TestCapabilitiesValidate`（参数取值校验：allowed 枚举、unsupported 拦截、unknown 放行）
+
+**待办（后续增量）**
+
+- `thinking` 枚举参数落地（Gemini 需新增 thinkingConfig 层级，属协议演进）。
+- function call 工具调用（V0.5 独立版本）。
 
 ---
 

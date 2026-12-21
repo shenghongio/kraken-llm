@@ -7,6 +7,27 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 模型级数值采样参数 `top_p` / `top_k`：与 `temperature` 同层处理，
+  走独立结构体字段（config → model → provider → cli → 各 Provider 透传）。
+  `top_p` 跨厂商通用；`top_k` 仅 Gemini 生效（OpenAI 协议无此字段，忽略）
+- Provider 级参数路由：枚举参数继续走 `params` 透传，OpenAI 侧由
+  `MarshalJSON` 平铺到请求体顶层；Gemini 侧新增 `applyParams` 集中路由，
+  把 `service_tier` 映射到顶层字段（Gemini 参数分层：采样参数在
+  `generationConfig`，服务档位在顶层），后期新增枚举参数只需加一条 case
+- 能力注册表新增参数常量 `top_p` / `top_k` / `service_tier`，
+  请求发送前对 `top_p` / `top_k` 做三态拦截，`service_tier` 走取值校验
+
+### 修复
+
+- `ParamSpecConfig` 的 YAML tag 由 `value` 修正为 `values`，
+  修复映射写法（`{values: [...], default: ...}`）解析时取值丢失的问题
+- `ParamSpecConfig.UnmarshalYAML` 标量判断由 `!=` 修正为 `==`，
+  修复标量简写（`temperature: unsupported`）无法解析的问题
+- OpenAI `MarshalJSON` 平铺条件由 `!exists` 修正为 `exists`，
+  修复 Params 无法平铺、反而覆盖固定字段的问题
+
 ## [0.4.0]
 
 Model Registry：V0.4 主题是把「模型别名 / API Model ID / 精确版本能力」三者分离，

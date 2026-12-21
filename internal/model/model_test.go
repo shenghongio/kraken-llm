@@ -83,9 +83,9 @@ func TestFromConfigCapabilitiesFallback(t *testing.T) {
 
 // TestCapabilitiesSupported 验证三态查询：登记返回对应值，未登记返回 unknown。
 func TestCapabilitiesSupported(t *testing.T) {
-	c := &Capabilities{Params: map[string]Capability{
-		"temperature": CapSupported,
-		"stream":      CapUnsupported,
+	c := &Capabilities{Params: map[string]ParamSpec{
+		"temperature": {State: CapSupported},
+		"stream":      {State: CapUnsupported},
 	}}
 	if got := c.Supported("temperature"); got != CapSupported {
 		t.Errorf("temperature = %q, want supported", got)
@@ -110,5 +110,24 @@ func TestCapabilitiesNil(t *testing.T) {
 func TestLookup(t *testing.T) {
 	if Lookup("not-registered") != nil {
 		t.Error("expected nil for unregistered model")
+	}
+}
+
+func TestCapabilitiesValidate(t *testing.T) {
+	c := &Capabilities{Params: map[string]ParamSpec{
+		"reasoning_effort": ParamSpec{State: CapSupported, Values: []string{"low", "medium", "high"}},
+		"thinking":         ParamSpec{State: CapUnsupported},
+	}}
+	if err := c.Validate("reasoning_effort", "high"); err != nil {
+		t.Errorf("high should be allowed: %v", err)
+	}
+	if err := c.Validate("reasoning_effort", "max"); err == nil {
+		t.Error("max should be rejected")
+	}
+	if err := c.Validate("thinking", "auto"); err == nil {
+		t.Error("unsupported should be rejected")
+	}
+	if err := c.Validate("unknown_param", "x"); err != nil {
+		t.Errorf("unknown should pass: %v", err)
 	}
 }

@@ -136,6 +136,10 @@ func (a *App) runAsk(args []string) int {
 		a.errorf("ask: %v", err)
 		return exitUsage
 	}
+	if err := model.LoadCapabilities(cfg.Capabilities); err != nil {
+		a.errorf("ask: %v", err)
+		return exitUsage
+	}
 	models := model.FromConfig(cfg.Models)
 
 	// 未指定模型时使用配置里的default_model。指定了但是不在配置中则直接报错，而不是回到default默认模型
@@ -149,7 +153,7 @@ func (a *App) runAsk(args []string) int {
 		return exitUsage
 	}
 	// 发送前拦截明确不支持的参数，避免发出必然失败的请求:unknown放行
-	if err := validateCapabilities(model.Lookup(resolve.Capabilities), resolve.Name, *system != "", *stream); err != nil {
+	if err := validateCapabilities(model.Lookup(resolve.Capabilities), resolve, *system != "", *stream); err != nil {
 		a.errorf("ask: %v", err)
 		return exitUsage
 	}
@@ -167,10 +171,30 @@ func (a *App) runAsk(args []string) int {
 	// ctr+c 优雅终端，把信号传递到context，在途http 请求被取消
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	maxTokens := cfg.MaxTokens()
+	if resolve.MaxTokens != nil {
+		maxTokens = *resolve.MaxTokens
+	}
+	var temperature float64
+	if resolve.Temperature != nil {
+		temperature = *resolve.Temperature
+	}
+	var topP float64
+	if resolve.TopP != nil {
+		topP = *resolve.TopP
+	}
+	var topK int
+	if resolve.TopK != nil {
+		topK = *resolve.TopK
+	}
 	rep := &provider.Request{
 		Messages:          []provider.Message{{Role: provider.RoleUser, Content: prompt}},
-		MaxTokens:         cfg.MaxTokens(),
+		MaxTokens:         maxTokens,
 		SystemInstruction: *system,
+		Temperature:       temperature,
+		TopP:              topP,
+		TopK:              topK,
+		Params:            resolve.Params,
 	}
 	// 单轮观测记录在CLI 层创建，provider 不参与计时
 	// Verbose 在这里注入一次，后续不再重复传递
@@ -239,15 +263,32 @@ func isTruncated(finishReason string) bool {
 // 只有明确 unsupported 才拦截，并给出清晰错误（§4.3-6）。
 // caps 为 nil 时视为全部 unknown，直接放行。
 
-func validateCapabilities(caps *model.Capabilities, name string, systemSet, stream bool) error {
+func validateCapabilities(caps *model.Capabilities, m *model.Model, systemSet, stream bool) error {
 	if caps == nil {
 		return nil
 	}
 	if systemSet && caps.Supported(model.ParamSystemInstruction) == model.CapUnsupported {
-		return fmt.Errorf("model %q does not support system instruction", name)
+		return fmt.Errorf("model %q does not support system instruction", m.Name)
 	}
 	if stream && caps.Supported(model.ParamStream) == model.CapUnsupported {
-		return fmt.Errorf("model %q does not support streaming", name)
+		return fmt.Errorf("model %q does not support streaming", m.Name)
+	}
+	if m.Temperature != nil && caps.Supported(model.ParamTemperature) == model.CapUnsupported {
+		return fmt.Errorf("model %q does not support temperature", m.Name)
+	}
+	if m.MaxTokens != nil && caps.Supported(model.ParamMaxTokens) == model.CapUnsupported {
+		return fmt.Errorf("model %q does not support max_tokens", m.Name)
+	}
+	if m.TopP != nil && caps.Supported(model.ParamTopP) == model.CapUnsupported {
+		return fmt.Errorf("model %q does not support top_p", m.Name)
+	}
+	if m.TopK != nil && caps.Supported(model.ParamTopK) == model.CapUnsupported {
+		return fmt.Errorf("model %q does not support top_k", m.Name)
+	}
+	for k, v := range m.Params {
+		if err := caps.Validate(k, v); err != nil {
+			return fmt.Errorf("model %q: %w", m.Name, err)
+		}
 	}
 	return nil
 }
