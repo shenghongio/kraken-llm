@@ -148,11 +148,11 @@ Provider 负责处理协议差异，CLI 和上层应用不应该直接处理厂�
 | Go 版本 | 1.27.1，由 mise 管理 |
 | 配置格式 | YAML |
 | YAML 依赖 | gopkg.in/yaml.v3 |
-| CLI | ask / models / help（`version` 尚未实现） |
+| CLI | ask / models / version / help |
 | Provider | OpenAI 兼容协议、Gemini |
 | 流式输出 | 已支持 |
 | SSE | 已有共享解析器 |
-| 测试 | 86 个测试函数，7 个包 |
+| 测试 | 90 个测试函数，7 个包 |
 | MCP | 尚未实现 |
 | Agent Runtime | 尚未实现 |
 | Chat | 尚未实现 |
@@ -1052,13 +1052,13 @@ internal/
 ```text
 kraken ask
 kraken models
+kraken version
 kraken help
 ```
 
 未来逐步增加：
 
 ```text
-kraken version
 kraken chat
 kraken sessions
 kraken mcp
@@ -1087,7 +1087,7 @@ kraken agent
 |---|---|---|---|
 | V0.1 | Minimal LLM Client | 配置、Provider、ask、models | 已完成 |
 | V0.2 | Streaming | 流式输出、Gemini、OpenAI 兼容流式 | 已完成 |
-| V0.3 | Observability | Provider、TTFT、耗时、状态 | 规划中 |
+| V0.3 | Observability | Provider、TTFT、耗时、状态 | 实施中（已定为方案 A，含 `version` 与非流式截断提示） |
 | V0.4 | Context & File Input | `-f` 文件上下文 | 规划中 |
 | V0.5 | Interactive Chat | 多轮对话、会话持久化 | 规划中 |
 | V0.6 | MCP Client | MCP Server 连接、工具发现和调用 | 规划中 |

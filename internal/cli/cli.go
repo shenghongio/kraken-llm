@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/shenghongio/kraken-llm/internal/config"
 	"github.com/shenghongio/kraken-llm/internal/model"
@@ -20,8 +21,11 @@ import (
 // 默认配置文件路径，用户可用--config覆盖
 const defaultConfigPath = "config.yaml"
 
+// Version 默认 dev - 编译期间可使用-ldflags 覆盖
+var Version = "dev"
+
 // 退出状态码：0 成功，1 运行失败（请求/网络/上游报错），2 用法或配置错误。
-// 区分二者是为了让脚本能分辨「参数写错了」与「网络抖动，可以重试」。
+// 区分二者是为了让脚本能分辨[参数写错了]与[网络抖动，可以重试]。
 const (
 	exitOK      = 0
 	exitRuntime = 1
@@ -49,6 +53,8 @@ func (a *App) Run(args []string) int {
 		return a.runAsk(args[1:])
 	case "models":
 		return a.runModels(args[1:])
+	case "version":
+		return a.runVersion(args[1:])
 	case "help", "-h", "--help":
 		a.usage()
 		return exitOK
@@ -59,20 +65,23 @@ func (a *App) Run(args []string) int {
 	}
 }
 
-// usage 输出命令总览，v0.1只有ask 与models,其余命令后续在封装
+// usage 输出命令总览。已实现 ask / models / version / help，
+// 其余子命令（chat 等）按版本路线图后续再封装。
 func (a *App) usage() {
 	fmt.Fprintf(a.Stdout, `kraken - unified CLI for LLM providers
 
 Usage:
   kraken ask [flags] <prompt>
   kraken models [flags]
+  kraken version
   kraken help
 
 Flags for ask:
+  -c, --config string   path to config file (default: config.yaml)
   -m, --model string    model name defined in config (default: config default_model)
   -s, --system string   system instruction prepended to the conversation
-  --stream              stream the reply token by token (Gemini only)
-  -v, --verbose         print token usage to Stderr
+  --stream              stream the reply token by token
+  -v, --verbose         print request observability to Stderr
 `)
 }
 
@@ -81,6 +90,17 @@ Flags for ask:
 // 这里只补程序名前缀，避免格式串拼接导致词与词粘连。
 func (a *App) errorf(format string, args ...any) {
 	fmt.Fprintf(a.Stderr, "kraken: "+format+"\n", args...)
+}
+
+// 输出版本号与构建信息
+func (a *App) runVersion(args []string) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+	fmt.Fprintf(a.Stdout, "kraken: %s\n", Version)
+	return exitOK
 }
 
 // runAsk 执行一次性问答，
@@ -146,6 +166,14 @@ func (a *App) runAsk(args []string) int {
 		MaxTokens:         cfg.MaxTokens(),
 		SystemInstruction: *system,
 	}
+	// 单轮观测记录在CLI 层创建，provider 不参与计时
+	// Verbose 在这里注入一次，后续不再重复传递
+	rec := &requestRecord{
+		Provider: resolve.Provider,
+		Model:    resolve.Name,
+		Start:    time.Now(),
+		Verbose:  *verbose,
+	}
 
 	// 要求流式时必须真正支持流式，否则明确报错
 	// 而不是静默退化成非流式以为在逐字输出
@@ -155,7 +183,7 @@ func (a *App) runAsk(args []string) int {
 			a.errorf("ask: provider %q does not support streaming", resolve.Provider)
 			return exitUsage
 		}
-		return a.runStream(ctx, streamer, rep, resolve.Name, *verbose)
+		return a.runStream(ctx, streamer, rep, rec)
 	}
 
 	resp, err := providerClient.Generate(ctx, rep)
@@ -163,17 +191,38 @@ func (a *App) runAsk(args []string) int {
 		// 上下文被取消时给出简短提示，不再重复打印 err 里同样的 "context canceled"
 		if ctx.Err() != nil {
 			a.errorf("ask: canceled")
+			rec.finish(statusCancelled, time.Now()).printIfVerbose(a.Stderr)
 			return exitRuntime
 		}
 		a.errorf("ask: provider: %v", err)
+		rec.finish(statusError, time.Now()).printIfVerbose(a.Stderr)
 		return exitRuntime
 	}
 	fmt.Fprintln(a.Stdout, resp.Text)
-	if *verbose {
-		fmt.Fprintf(a.Stderr, "model=%s input=%d output=%d total=%d\n",
-			resolve.Name, resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.TotalTokens)
+
+	// 非流式同样检查结束原因，避免拿到被截断的回答却误以为完整
+	if isTruncated(resp.FinishReason) {
+		a.errorf("ask: warn: 回复未正常结束 (finishReason=%s)，可能被截断", resp.FinishReason)
 	}
+
+	// 用量诊断信息，只写stderr,避免污染可管道输出的stdout
+	rec.Usage = &UsageView{
+		InputTokens:  resp.Usage.InputTokens,
+		OutputTokens: resp.Usage.OutputTokens,
+		TotalTokens:  resp.Usage.TotalTokens,
+	}
+	rec.finish(statusOK, time.Now()).printIfVerbose(a.Stderr)
 	return exitOK
+}
+
+// isTruncated 判断结束原因是否表示回答可能不完整。
+// 空值视为上游未提供，不做判断；STOP（忽略大小写）视为正常结束。
+// 其余取值（如 length、MAX_TOKENS）一律视为可能被截断。
+func isTruncated(finishReason string) bool {
+	if finishReason == "" {
+		return false
+	}
+	return strings.ToUpper(finishReason) != "STOP"
 }
 
 // newProvider 按模型声明的 provider 名构造客户端。
@@ -221,14 +270,16 @@ func (a *App) runModels(args []string) int {
 // runStream 逐段接受并实施输出，避免等完整响应
 // 文本写 stdout,诊断写stderr，报错与非流式一致的分流约定
 // 管道与重定向拿到的仍然是纯回复内容
-func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req *provider.Request, modelName string, verbose bool) int {
+func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req *provider.Request, rec *requestRecord) int {
 	stream, err := sp.OpenStream(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			a.errorf("ask: canceled")
+			rec.finish(statusCancelled, time.Now()).printIfVerbose(a.Stderr)
 			return exitRuntime
 		}
 		a.errorf("ask: provider: %v", err)
+		rec.finish(statusError, time.Now()).printIfVerbose(a.Stderr)
 		return exitRuntime
 	}
 
@@ -255,14 +306,18 @@ func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req 
 				// 正文可能停在半句，补一个换行避免后续提示粘在尾部
 				fmt.Fprintln(a.Stdout)
 				a.errorf("ask: canceled")
+				rec.finish(statusCancelled, time.Now()).printIfVerbose(a.Stderr)
 				return exitRuntime
 			}
 			a.errorf("ask: provider: %v", err)
+			rec.finish(statusError, time.Now()).printIfVerbose(a.Stderr)
 			return exitRuntime
 		}
 		// 增量文本直接写出，不额外增加换行，否则文字会被拆成多行
 		if recv.Text != "" {
 			fmt.Fprint(a.Stdout, recv.Text)
+			// 首段非空文本到达时记录，TTFT，用独立布尔保证只记录一次
+			rec.markFirstText(time.Now())
 		}
 		if recv.FinishReason != "" {
 			finishReason = recv.FinishReason
@@ -275,13 +330,19 @@ func (a *App) runStream(ctx context.Context, sp provider.StreamingProvider, req 
 	fmt.Fprintln(a.Stdout)
 
 	// 结束原因非正常值时提示，避免误以为拿到半截回答却以为已说完
-	// Gemini的正常结束时STOP其余视为异常
-	if finishReason != "" && strings.ToUpper(finishReason) != "STOP" {
-		a.errorf("ask: warn: 回复未正常结束 (finishReason=%s），可能被截断", finishReason)
+	// STOP（忽略大小写）视为正常结束，其余取值视为可能被截断
+	if isTruncated(finishReason) {
+		a.errorf("ask: warn: 回复未正常结束 (finishReason=%s)，可能被截断", finishReason)
 	}
-	// 用量属诊断信息，只写 stderr，避免污染可管道输出的 stdout
-	if verbose && usage != nil {
-		fmt.Fprintf(a.Stderr, "model=%s input=%d output=%d total=%d\n", modelName, usage.InputTokens, usage.OutputTokens, usage.TotalTokens)
+
+	// 用量属于诊断信息，只写stderr ,避免污染管道输出时的stdout
+	if usage != nil {
+		rec.Usage = &UsageView{
+			InputTokens:  usage.InputTokens,
+			OutputTokens: usage.OutputTokens,
+			TotalTokens:  usage.TotalTokens,
+		}
 	}
+	rec.finish(statusOK, time.Now()).printIfVerbose(a.Stderr)
 	return exitOK
 }

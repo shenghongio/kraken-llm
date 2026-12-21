@@ -1,5 +1,6 @@
 GO ?= go
-BIN := kraken
+BIN_DIR := bin
+BIN := $(BIN_DIR)/kraken
 PKG := ./...
 GOFMT ?= gofmt
 
@@ -13,7 +14,7 @@ RST  := $(shell printf '\033[0m')
 
 .PHONY: all build build-verbose armlinux armlinux32 test vet fmt fmt-check lint check run clean help
 
-# 输出文件名：宿主构建为 kraken，交叉编译自动带上目标平台后缀。
+# 输出文件：宿主构建为 bin/kraken，交叉编译自动带上目标平台后缀。
 target_name = $(BIN)$(if $(GOOS),-$(GOOS),)$(if $(GOARCH),-$(GOARCH),)
 
 # 构建标志拆成三个变量。
@@ -51,6 +52,9 @@ build:
 	@echo "$(BOLD)==> build$(RST)  $(DIM)cmd/kraken → $(target_name)$(RST)"
 	@echo "    $(DIM)GOOS=$(if $(GOOS),$(GOOS),$(shell $(GO) env GOOS)) GOARCH=$(if $(GOARCH),$(GOARCH),$(shell $(GO) env GOARCH))$(if $(GOARM), GOARM=$(GOARM),)$(if $(TRIMPATH), trimpath,)$(if $(LDFLAGS), ldflags=$(LDFLAGS),)$(if $(CLEAR), clear-cache,)$(RST)"
 	$(REQUIRE_GO)
+	# 产物统一输出到 bin/；构建前删除旧的同名产物，避免残留过时二进制。
+	@mkdir -p $(BIN_DIR)
+	@rm -f $(target_name)
 	@$(if $(CLEAR),echo "    $(DIM)$$ $(GO) clean -cache$(RST)"; $(GO) clean -cache)
 	@echo "    $(DIM)$$ $(GO) build $(GOFLAGS) $(build_flags) -v -x -o $(target_name) ./cmd/kraken$(RST)"
 	@CGO_ENABLED=$${CGO_ENABLED:-0} GOOS=$(GOOS) GOARCH=$(GOARCH) GOARM=$(GOARM) \
@@ -72,16 +76,13 @@ armlinux32:
 	@$(MAKE) --no-print-directory build GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0
 
 # ----------------------------------------------------------------- test
+# 直接信任 go test 的退出码，不再用 grep "FAIL" 判断：
+# 后者在测试日志含 "FAIL" 字面量时会误报，且 go test 失败本就返回非零码。
 test:
 	@echo "$(BOLD)==> test$(RST)   $(DIM)$(PKG)$(RST)"
 	$(REQUIRE_GO)
-	@set -o pipefail; \
-	$(GO) test $(PKG) -count=1 2>&1 | tee /tmp/kraken-test.log | sed 's/^/    /'; \
-	if grep -q "FAIL" /tmp/kraken-test.log; then \
-		echo "    $(RED)FAIL$(RST) 测试未通过，详情见上方输出"; exit 1; \
-	else \
-		echo "    $(GRN)PASS$(RST) 全部测试通过"; \
-	fi
+	@$(GO) test $(PKG) -count=1
+	@echo "    $(GRN)PASS$(RST) 全部测试通过"
 
 # ------------------------------------------------------------------ vet
 vet:
@@ -90,10 +91,12 @@ vet:
 	@$(GO) vet $(PKG) && echo "    $(GRN)PASS$(RST) 无问题"
 
 # ------------------------------------------------------------------ fmt
+# 与 fmt-check 同用 gofmt，只是加 -w 落盘，保证两者范围一致：
+# fmt-check 报出的文件，make fmt 一定能修掉。
 fmt:
 	@echo "$(BOLD)==> fmt$(RST)    $(DIM)格式化代码（会修改文件）$(RST)"
 	$(REQUIRE_GO)
-	@out="$$($(GO) fmt $(PKG))"; \
+	@out="$$($(GOFMT) -l -w .)"; \
 	if [ -n "$$out" ]; then \
 		echo "    $(YEL)FIXED$(RST) 已格式化："; echo "$$out" | sed 's/^/      /'; \
 	else \
@@ -102,13 +105,14 @@ fmt:
 
 fmt-check:
 	@echo "$(BOLD)==> fmt-check$(RST) $(DIM)只读检查，不改文件$(RST)"
-	@command -v $(GOFMT) >/dev/null 2>&1 || { \
-		echo "    $(RED)FAIL$(RST) 找不到 $(GOFMT)，请确认 Go 工具链已在 PATH 中"; exit 1; \
-	}
+	$(REQUIRE_GO)
 	@out="$$($(GOFMT) -l .)"; \
 	if [ -n "$$out" ]; then \
-		echo "    $(RED)FAIL$(RST) 以下文件格式不规范，请运行 make fmt："; \
-		echo "$$out" | sed 's/^/      /'; exit 1; \
+		echo "    $(RED)FAIL$(RST) 以下文件格式不规范："; \
+		echo "$$out" | sed 's/^/      /'; \
+		echo "    $(DIM)差异预览（可直接 make fmt 修复）：$(RST)"; \
+		$(GOFMT) -d $$out | sed 's/^/      /'; \
+		exit 1; \
 	else \
 		echo "    $(GRN)PASS$(RST) 格式规范"; \
 	fi
@@ -128,13 +132,14 @@ run:
 	@$(GO) run ./cmd/kraken
 
 clean:
-	@rm -f $(BIN) kraken-linux-arm64 kraken-linux-arm kraken-linux-amd64 coverage.txt coverage.html
+	@rm -rf $(BIN_DIR) coverage.txt coverage.html
+	@rm -f kraken kraken-linux-arm64 kraken-linux-arm kraken-linux-amd64
 	@$(RM) -r dist 2>/dev/null || true
 	@echo "    cleaned"
 
 help:
 	@echo "$(BOLD)kraken 常用目标$(RST)"
-	@echo "  $(GRN)build$(RST)          编译本机；打印完整构建链路"
+	@echo "  $(GRN)build$(RST)          编译本机，产物在 bin/；打印完整构建链路"
 	@echo "  $(GRN)build-verbose$(RST)  等同 build（兼容旧名）"
 	@echo "  $(GRN)armlinux$(RST)       交叉编译 Linux ARM64（aarch64）"
 	@echo "  $(GRN)armlinux32$(RST)     交叉编译 Linux ARM 32 位（ARMv7）"

@@ -75,14 +75,17 @@ kraken ask -m doubao-seed-1-6-250615 "你好"
 # 添加系统提示词
 kraken ask -s "你是一个简洁的助手" "解释 TCP 三次握手"
 
-# 查看 token 用量（输出到 stderr，不污染 stdout）
+# 查看观测记录（provider/ttft/elapsed/status/tokens，输出到 stderr，不污染 stdout）
 kraken ask -v "hello"
 
 # 流式输出，边收边打（Ctrl+C 可中断）
 kraken ask --stream "用三句话解释什么是 MCP"
 
-# 流式 + 用量
+# 流式 + 观测记录
 kraken ask --stream -v "hello"
+
+# 查看构建版本号
+kraken version
 
 # 列出配置中的模型，* 标记默认模型
 kraken models

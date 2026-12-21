@@ -1,6 +1,6 @@
 # Kraken LLM 开发进度与决策记录
 
-> 更新于 2026-12-18，分支 `dev/v0.2`，工作区含文档修订改动（`AGENTS.md` / `PROGRESS.md` 尚未提交）。
+> 更新于 2026-12-21，分支 `dev/v0.3`，工作区含 V0.3 可观测性改动（尚未提交）。
 > 本文档记录各阶段已完成内容、过程中遗漏或踩到的问题、以及待决策事项。
 
 ---
@@ -9,13 +9,13 @@
 
 | 项 | 状态 |
 |---|---|
-| 分支 | `dev/v0.2`（已推送到 `origin`，领先 `master` 2 个提交） |
-| 工作区 | 含文档修订改动（待提交） |
+| 分支 | `dev/v0.3`（自 `dev/v0.2` 切出，尚未提交/推送） |
+| 工作区 | 含 V0.3 可观测性改动（待提交） |
 | 格式 / 静态检查 | `gofmt -l .` 无输出，`go vet ./...` 通过 |
-| 测试 | 7 个包全部通过，共 86 个测试函数 |
+| 测试 | 7 个包全部通过，共 90 个测试函数 |
 | 依赖 | 仅 `gopkg.in/yaml.v3`（最小依赖） |
 | 工具链 | mise 固定 Go 1.27.1（`mise.toml`） |
-| 生产代码规模 | 约 1276 行（7 个文件） |
+| 生产代码规模 | 约 1427 行（9 个文件） |
 
 ### 提交历史
 
@@ -29,7 +29,7 @@
 
 | 包 | 测试数 | 说明 |
 |---|---|---|
-| `internal/cli` | 18 | 子命令、退出码、stdout/stderr 分流、流式输出 |
+| `internal/cli` | 22 | 子命令、退出码、stdout/stderr 分流、流式输出、观测行、截断提示、version |
 | `internal/config` | 18 | 加载、校验、密钥解析、敏感字段 |
 | `internal/model` | 3 | 模型解析与回退 |
 | `internal/provider` | 2 | 共享工具（截断） |
@@ -139,39 +139,72 @@
 
 1. **双前缀 `ask: config: config:`** —— 第一版在 CLI 手工加 `config:`，但 `config` 与 `model` 包的错误文本已自带该前缀。**单元测试未发现**（只断言退出码），靠真实冒烟才暴露。已补断言固化。
 
+### 阶段 4：V0.3 可观测性（分支 `dev/v0.3`，未提交）
+
+**已完成**
+
+| 能力 | 实现 |
+|---|---|
+| 观测记录 | `requestRecord` 单轮观测数据 + `finish`/`markFirstText` 链式，计时全在 CLI 层，provider 包未动 |
+| 观测行输出 | `-v` 写 stderr：`provider` / `model` / `ts` / `ttft` / `elapsed` / `status` / `input` / `output` / `total` |
+| TTFT | 仅流式输出，独立布尔 `HasTTFT` 标记首段非空文本，非流式不输出该字段 |
+| 三态状态 | `ok` / `error` / `cancelled` 字符串，不引入枚举（D2 保持开放） |
+| `version` 子命令 | 输出 `kraken: <version>`，默认 `dev`，可 `-ldflags` 覆盖 |
+| 非流式截断提示 | `isTruncated` 统一判断流式与非流式结束原因 |
+| 构建产物管理 | 统一输出到 `bin/`，构建前自动清理同名旧产物，`bin/` 已排除出 git |
+| 工具链一致 | Makefile `fmt` / `fmt-check` 统一 gofmt，修复「检查与格式化范围不一致」 |
+
+**阶段内修复的问题**
+
+1. **字段名拼写** —— `TotalTolens` → `TotalTokens`、`outbut` → `output`。
+2. **观测字段命名不一致** —— `start` 与 D1 的 `ts` 不统一，统一为 `ts`。
+3. **`-v` 描述过时** —— usage 仍写「print token usage」，改为「print request observability」。
+4. **`--stream (Gemini only)` 过时** —— V0.2 已支持 OpenAI/ark 流式，去掉限定。
+5. **截断提示文案不一致** —— 流式与非流式统一为全角逗号。
+6. **分支与文档不同步** —— 切 `dev/v0.3` 后更新分支记录与路线图状态。
+
+**阶段内新增测试**
+
+- `TestVersionCommand`、`TestAskVerboseRecord`、`TestAskStreamVerboseHasTTFT`、`TestAskNonStreamTruncationNotice`。
+
 ---
 
 ## 三、待决策事项
 
-### D1. 追踪与用量统计的实现范围（当前主要决策）
+### D1. 追踪与用量统计的实现范围（已决策：选 A）
 
-AGENTS.md §6 定义 V0.3 第一阶段观测范围为 10 个字段（Provider、Model、Timestamp、TTFT、Elapsed、Status、Input / Output / Total tokens），现状对比：
+**决策（2026-12-18）：选 A。** `-v` 在现有统计行上追加 `provider` / `ts` / `ttft` / `elapsed` / `status`，计时统一在 CLI 层，不改动 `provider` 包任何结构。
 
-| 要求字段 | 现状 |
+A 的最终范围（已锁定）：
+
+| 项 | 决定 |
 |---|---|
-| Provider | 未采集（`resolve.Provider` 在 CLI 已可见，未输出） |
-| Model | `-v` 时打印，不落地 |
-| Timestamp | 未实现 |
-| TTFT | 未实现（流式 CLI 层循环已有 `recv.Text` 判定点，可直接加） |
-| Elapsed | 未实现 |
-| Status | 未实现（ok / error / cancelled 三态待定，见 D2） |
-| Input / Output / Total tokens | 已回填，`-v` 打印 |
-| 本地用量历史 / Tool-call / Agent Iteration | AGENTS.md §6.3、§12 明确暂不实现（非 V0.3 第一阶段范围） |
+| 输出开关 | 仍由 `-v` 控制，不做默认常开 |
+| 输出位置 | 仅 stderr，改写现有那一行，不新增行、不新增 flag |
+| 新增字段 | `provider` / `ts` / `ttft` / `elapsed` / `status` |
+| TTFT | 仅流式输出；非流式不出现该字段（不填 0） |
+| TTFT 判定 | 流式循环中 `recv.Text != ""` 首次命中，用独立布尔 + 时间戳 |
+| Status | 三态字符串 `ok` / `error` / `cancelled`，本版不引入枚举（D2 仍开放） |
+| 实现拆分 | 抽成单轮 `recordRequest(...)` 函数，便于 V0.5 `chat` 每轮复用，避免计时逻辑重复 |
+| 明确不做 | JSONL、`~/.kraken/usage.jsonl` 落库、`kraken usage` 子命令、TTY 默认开（均按 AGENTS.md §6.3） |
 
-**待选方案**
+**连同 V0.3 一并处理的已声明缺口**（已决策：并入）：
 
-| 选项 | 内容 | 改动量 | 评价 |
-|---|---|---|---|
-| **A** | `-v` 增加 `provider` / `elapsed` / `ttft` / `status` | 仅 `cli.go`，约 40 行 | 推荐先做：不动 provider 结构，覆盖核心指标 |
-| **B** | A + `--trace` 单行 JSON 输出 | CLI + 小结构，约 80 行 | 适合需要机器可读日志的场景 |
-| **C** | B + `~/.kraken/usage.jsonl` 落库 + `kraken usage` 子命令 | 新增包，约 200 行 | 建议独立版本 |
+- `kraken version` 子命令（AGENTS.md §3/§15 与 README 已声明，代码缺失）。
+- 非流式路径的 `FinishReason` 截断提示（流式已有，非流式目前直接输出正文、不检查）。
+
+**未选方案保留记录**
+
+| 选项 | 内容 | 未被选原因 |
+|---|---|---|
+| B | A + `--trace` 单行 JSON 输出 | 当前无机器消费场景，且处在 §6.3 边界；A 的字段结构可直接复用于 B，属后续增量 |
+| C | B + `~/.kraken/usage.jsonl` 落库 + `kraken usage` 子命令 | 与 AGENTS.md §6.3 直接冲突，需独立版本评估 |
 
 **已形成的设计判断**
 
 - 计时**统一在 CLI 层**做，不给 `provider.Response` 加 `Duration` 字段。理由：`time.Now()` 属观测职责，provider 只负责协议翻译；且流式下「耗时」有 TTFT 与 total 两种含义，单一 `Duration` 必然歧义。
 - TTFT（首段文本到达时间）比总耗时更有价值，应优先采集。
-
-**需要决定**：选 A / B / C。
+- 交互式对话（V0.5）后续实现：新包承载多轮循环，复用 `Request.Messages` 累积历史，流式时需累积本轮 assistant 全文；会话持久化用 `~/.kraken/sessions/*.json`，不引 SQLite、不引 TUI，且每轮复用同一 `recordRequest` 输出统计。
 
 ### D2. 错误类别的实现方式
 
@@ -182,7 +215,7 @@ AGENTS.md §6 定义 V0.3 第一阶段观测范围为 10 个字段（Provider、
 | 保持现状 | 字符串前缀 | 简单，但新增调用点易漏标 |
 | 引入 `ErrorKind` 枚举 | 跨包改造 `error` 契约 | 类型安全，属架构调整，建议与 D1 合并考虑 |
 
-**关联**：D1 的 `Request status` 字段本质就是错误类别，二者应一起设计。
+**关联**：D1 的 `status` 字段本质就是错误类别。D1 已决定 V0.3 先写三态字符串 `ok/error/cancelled`，**不引入枚举**；枚举化保留为后续独立评估项。
 
 ### D3. V0.2 是否合并到 master
 
@@ -244,11 +277,11 @@ AGENTS.md §6 定义 V0.3 第一阶段观测范围为 10 个字段（Provider、
 ## 六、下一步建议
 
 1. **提交本次文档一致性修订**（`AGENTS.md` / `PROGRESS.md`），固定文档基线。
-2. **决策 D1**（追踪范围），然后按选定方案实施。
-3. **决策 D2**（错误类别），与 D1 的 `Status` 字段一并设计。
+2. **D1 已决策为 A**（含 `version` 与非流式截断提示），下一步在新分支 `dev/v0.3` 实施。
+3. **决策 D2**（错误类别）：V0.3 先写三态字符串，枚举化仍待定。
 4. **决策 D3**（合并方式），将 `dev/v0.2` 合入 `master`。
 5. **决策 D5**（工具链绑定），避免 `make check` 在日常使用中静默失效。
-6. 之后进入 V0.3，主题由 D4 决定。
+6. V0.3 按 D1 的 A 范围实现；V0.5 再进入交互式对话设计。
 
 ---
 
