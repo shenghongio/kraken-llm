@@ -10,7 +10,7 @@
 | 项 | 状态 |
 |---|---|
 | 分支 | `dev/v0.4`（V0.4 收尾已提交） |
-| 工作区 | 干净（thinking 落地 + 参数常量补齐已提交） |
+| 工作区 | 干净（thinking 落地 + 参数常量补齐已随 `5d86390` 提交） |
 | 格式 / 静态检查 | `make check`（fmt-check → vet → test）全绿 |
 | 测试 | 7 个包全部通过，共 99 个测试函数 |
 | 依赖 | 仅 `gopkg.in/yaml.v3`（最小依赖） |
@@ -21,6 +21,7 @@
 
 | 提交 | 说明 |
 |---|---|
+| `5d86390` | feat: V0.4 收尾（thinking 落地 + 参数常量补齐 + kimi 深度思考兼容） |
 | `3fb0ac0` | feat: V0.4 常用参数扩展（top_p / top_k / service_tier） |
 | `c111405` | feat: V0.4 Model Registry 基础（别名/API Model ID/能力三态分离） |
 | `fab39fa` | docs: 新增项目总体设计文档 |
