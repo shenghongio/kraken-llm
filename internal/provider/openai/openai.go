@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/shenghongio/kraken-llm/internal/provider"
@@ -96,6 +97,13 @@ func (r *chatRequest) MarshalJSON() ([]byte, error) {
 		if _, exists := m[k]; exists {
 			continue
 		}
+		// thinking 在 ark（火山方舟）协议里是对象类型 openapi.Thinking，
+		// 而非字符串：{"type":"enabled"}。config 里透传的是字符串值，
+		// 这里做字符串 → 对象的协议转换；其余参数照常平铺字符串。
+		if k == "thinking" {
+			m[k] = map[string]string{"type": v}
+			continue
+		}
 		m[k] = v
 	}
 	return json.Marshal(m)
@@ -111,7 +119,13 @@ type streamOptions struct {
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Content string `json:"content"`
+			// Content 有两种形态：
+			//   - 纯文本模型：字符串，如 "hello"
+			//   - 深度思考模型（thinking: enabled）：数组，
+			//     [{"type":"text","text":"..."},{"type":"thought","signature":"...","summary":[...]}]
+			// 用 RawMessage 保留原始 JSON，统一交给 contentText 提取正文，
+			// 避免声明为 string 时数组形态直接 Unmarshal 报错。
+			Content json.RawMessage `json:"content"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -122,11 +136,48 @@ type chatResponse struct {
 	} `json:"usage"`
 }
 
+// contentBlock 是深度思考模式下content 数组的单个元素
+// 本版只提取正文 text 块，thought 块的 summary 仅声明结构占位，
+// 暂不并入正文（思考内容是否展示留待 V0.5）
+type contentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+	// summary 是 thought 块的思考摘要，本版不读取内容，仅保证结构兼容。
+	Summary json.RawMessage `json:"summary"`
+}
+
+// contentText 从 content 的 RawMessage 提取正文文本：
+//   - 字符串形态：原样返回（纯文本模型）；
+//   - 数组形态：只拼接 type == "text" 的块，thought 块忽略；
+//   - null / 空 / 无法识别的形态：保守返回空串，不报错。
+func contentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var blocks []contentBlock
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, blk := range blocks {
+		if blk.Type == "text" {
+			b.WriteString(blk.Text)
+		}
+	}
+	return b.String()
+}
+
 // streamChunk 是流式响应中的单段，增量文本在 choices[0].delta.content 上。
 type streamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content string `json:"content"`
+			// Content 与 chatResponse.Message.Content 同源：纯文本模型是字符串，
+			// 深度思考模型可能是含 thought 块的数组，统一用 contentText 提取。
+			Content json.RawMessage `json:"content"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -188,9 +239,8 @@ func (o *OpenAI) Generate(ctx context.Context, req *provider.Request) (*provider
 		return nil, fmt.Errorf("openai: empty choices")
 	}
 
-	// TODO: 已知待完善点：仅取第一个 choice，也未统计真实耗时（§18 用量与状态字段）。
 	return &provider.Response{
-		Text:         cr.Choices[0].Message.Content,
+		Text:         contentText(cr.Choices[0].Message.Content),
 		FinishReason: cr.Choices[0].FinishReason,
 		Usage: provider.Usage{
 			InputTokens:  cr.Usage.PromptTokens,
@@ -272,7 +322,7 @@ func (s *openaiStream) Recv() (*provider.StreamEvent, error) {
 		out := &provider.StreamEvent{}
 		// 首段可能只带 role 而无 content，此时 Text 为空属正常。
 		if len(chunk.Choices) > 0 {
-			out.Text = chunk.Choices[0].Delta.Content
+			out.Text = contentText(chunk.Choices[0].Delta.Content)
 			out.FinishReason = chunk.Choices[0].FinishReason
 		}
 		// 用量仅出现一次，部分端点会单独发一段 choices 为空的用量段。

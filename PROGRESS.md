@@ -1,6 +1,6 @@
 # Kraken LLM 开发进度与决策记录
 
-> 更新于 2026-12-21，分支 `dev/v0.4`，工作区含 V0.4 常用参数扩展改动（尚未提交）。
+> 更新于 2026-12-24，分支 `dev/v0.4`，V0.4 收尾（thinking 落地 + 参数常量补齐）已完成。
 > 本文档记录各阶段已完成内容、过程中遗漏或踩到的问题、以及待决策事项。
 
 ---
@@ -9,8 +9,8 @@
 
 | 项 | 状态 |
 |---|---|
-| 分支 | `dev/v0.4`（本次常用参数扩展改动尚未提交） |
-| 工作区 | 含 V0.4 常用参数扩展（top_p / top_k / service_tier）与 3 个 bug 修复（待提交） |
+| 分支 | `dev/v0.4`（V0.4 收尾已提交） |
+| 工作区 | 干净（thinking 落地 + 参数常量补齐已提交） |
 | 格式 / 静态检查 | `make check`（fmt-check → vet → test）全绿 |
 | 测试 | 7 个包全部通过，共 99 个测试函数 |
 | 依赖 | 仅 `gopkg.in/yaml.v3`（最小依赖） |
@@ -21,6 +21,7 @@
 
 | 提交 | 说明 |
 |---|---|
+| `3fb0ac0` | feat: V0.4 常用参数扩展（top_p / top_k / service_tier） |
 | `c111405` | feat: V0.4 Model Registry 基础（别名/API Model ID/能力三态分离） |
 | `fab39fa` | docs: 新增项目总体设计文档 |
 | `971a65a` | feat: V0.3 可观测性与 version 子命令 |
@@ -199,12 +200,12 @@
 
 **待办（后续增量）**
 
-- 向注册表填充真实模型能力条目（当前为空，全部 unknown）。
+- 向注册表填充真实模型能力条目（阶段 6 已完成：config 已登记 8 个模型能力条目）。
 - `MaxTokens`/`Temperature` 参数校验（需先明确默认值语义，见 §三 D6）。
 
 ---
 
-### 阶段 6：V0.4 常用参数扩展（分支 `dev/v0.4`，未提交）
+### 阶段 6：V0.4 常用参数扩展（提交 `3fb0ac0`）
 
 **已完成**
 
@@ -213,6 +214,7 @@
 | 数值采样参数 | `top_p` / `top_k` 与 `temperature` 同层处理，走独立结构体字段（config → model → provider → cli → Provider 透传）；`top_p` 跨厂商，`top_k` 仅 Gemini |
 | 枚举参数路由 | `service_tier` 等枚举参数走 `params` 透传：OpenAI 侧 `MarshalJSON` 平铺到顶层，Gemini 侧新增 `applyParams` 集中路由到 `serviceTier` 顶层字段 |
 | 能力校验 | 新增 `top_p` / `top_k` / `service_tier` 参数常量，请求发送前对 `top_p` / `top_k` 做三态拦截，枚举参数走 `Capabilities.Validate` 取值校验 |
+| thinking 深度思考 | 补 `reasoning_effort` / `thinking` 常量；请求侧 ark 的 thinking 是对象 `{"type":"enabled"}` 而非字符串，`MarshalJSON` 做字符串→对象转换；响应侧 kimi 深度思考返回 content 数组，`contentText` 兼容提取 text、忽略 thought（展示放 V0.5）。另：`kimi-k3-1-pro-261024` 始终思考、不使用 thinking 参数，已登记 unsupported |
 
 **参数分层约定**
 
@@ -232,7 +234,8 @@
 
 **待办（后续增量）**
 
-- `thinking` 枚举参数落地（Gemini 需新增 thinkingConfig 层级，属协议演进）。
+- GLM 等其他模型 thinking 格式接入（迭代优化）。
+- thought 思考内容展示（V0.5）。
 - function call 工具调用（V0.5 独立版本）。
 
 ---
@@ -314,7 +317,7 @@ A 的最终范围（已锁定）：
 | Makefile 内改用 `mise exec` 包装 | 不依赖用户 shell 配置，但 Makefile 与 mise 耦合 |
 | 保持现状并文档注明 | 成本最低 |
 
-### D6. Model Registry 参数校验的默认值语义（待决策）
+### D6. Model Registry 参数校验的默认值语义（已决策：保持现状）
 
 V0.4 已落地 `-s`（system_instruction）与 `--stream`（stream）两个显式参数的本地校验。
 `MaxTokens` / `Temperature` 尚未纳入校验，原因是它们当前由 CLI 填默认值，无法区分「用户显式指定」与「默认值」。
@@ -325,7 +328,12 @@ V0.4 已落地 `-s`（system_instruction）与 `--stream`（stream）两个显�
 | 默认值不再内置 | CLI 不填默认，仅当用户显式传参时才带上 | 语义最清晰，但需改 CLI 与既有测试 |
 | 三态区分「默认值」 | 注册表为参数增加「默认值」标记 | 复杂度高，收益有限 |
 
-**倾向**：V0.4 保持现状；待注册表填充真实能力后再按需决策。
+**决策（2026-12-24）：保持现状。** 仅校验 `-s` / `--stream`；`MaxTokens` / `Temperature` 暂不纳入校验，待注册表填充真实能力后再按需决策。
+
+### D7. `-f` 文件上下文的版本归属（已决策：并入 V0.5）
+
+原「V0.4 Context」主题被 Model Registry 顶替，`-f` 文件上下文未随 V0.4 实现。
+**决策（2026-12-21）：并入 V0.5**，与 Chat / function call 一起做。现有 `Message` / `Request.Messages` 已支持多消息，上下文组装可复用，无需改动 Provider 协议层。
 
 ---
 
@@ -357,12 +365,15 @@ V0.4 已落地 `-s`（system_instruction）与 `--stream`（stream）两个显�
 
 ## 六、下一步建议
 
-1. **提交本次文档一致性修订**（`AGENTS.md` / `PROGRESS.md`），固定文档基线。
-2. **D1 已决策为 A**（含 `version` 与非流式截断提示），下一步在新分支 `dev/v0.3` 实施。
-3. **决策 D2**（错误类别）：V0.3 先写三态字符串，枚举化仍待定。
-4. **决策 D3**（合并方式），将 `dev/v0.2` 合入 `master`。
-5. **决策 D5**（工具链绑定），避免 `make check` 在日常使用中静默失效。
-6. V0.3 按 D1 的 A 范围实现；V0.5 再进入交互式对话设计。
+> 更新于 2026-12-24，V0.4 收尾已完成并提交。
+
+1. ~~V0.4 收尾 —— 参数常量补齐~~（已完成）。
+2. ~~V0.4 收尾 —— `thinking` 参数落地~~（已完成）。冒烟确认：`kimi-k3-1-pro-261024` 始终思考、不使用 thinking 参数；ark 侧 thinking 是对象 `{"type":"enabled"}` 而非字符串。已把 kimi 的 thinking 登记为 unsupported，`MarshalJSON` 做字符串→对象转换，`contentText` 兼容 content 数组。
+3. ~~D6 正式落笔~~（已完成：保持现状）。
+4. **V0.5 主线（新分支 `dev/v0.5`）**：Chat + function call + `-f` 文件上下文（D7 已决策并入）。
+   - 前置：`Role` 补 `tool`/`system`、`Response` 补 `ToolCalls`、CLI 抽离 Application 层。
+   - 主线：工具声明 → 调用解析 → 执行循环。
+   - 追加：`thought` 思考内容展示（kimi 深度思考响应；V0.4 已做 content 数组兼容、暂忽略 thought，展示逻辑放本版）。
 
 ---
 

@@ -102,6 +102,7 @@ capabilities:
     reasoning_effort:
       values: [none, low, high, max]
       default: max
+    thinking: unsupported  # 始终思考，不使用 thinking 参数
 
   # service_tier 是 Gemini 顶层字段（在 generationConfig 之外），
   # 取值 flex / standard / priority。

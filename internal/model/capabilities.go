@@ -25,11 +25,16 @@ const (
 	ParamTopP              = "top_p"
 	ParamTopK              = "top_k"
 	ParamServiceTier       = "service_tier"
+	ParamReasoningEffort   = "reasoning_effort"
+	ParamThinking          = "thinking"
 )
 
 // ParamSpec 描述单个参数在某个精确模型版本上的完整能力：
 // 是否支持、允许的取值集合、默认值。
 // Values 为 nil 表示不约束取值（任意值放行）；Default 为空表示未知。
+
+// TODO: 当前参数校验在 service 层处理，尚未透传到 cli 层；后续随版本演进可能需要重新评估。
+
 type ParamSpec struct {
 	State   Capability
 	Values  []string
