@@ -126,6 +126,10 @@ type chatResponse struct {
 			// 用 RawMessage 保留原始 JSON，统一交给 contentText 提取正文，
 			// 避免声明为 string 时数组形态直接 Unmarshal 报错。
 			Content json.RawMessage `json:"content"`
+			// ToolCalls 仅在 function call 场景出现。provider.ToolCall 的 JSON 字段名
+			// （id/type/function/name/arguments）与 OpenAI 兼容协议天然一致，
+			// 直接复用共享层结构，无需再定义包内私有结构。
+			ToolCalls []provider.ToolCall `json:"tool_calls"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -242,6 +246,8 @@ func (o *OpenAI) Generate(ctx context.Context, req *provider.Request) (*provider
 	return &provider.Response{
 		Text:         contentText(cr.Choices[0].Message.Content),
 		FinishReason: cr.Choices[0].FinishReason,
+		// ToolCalls 直接透传：OpenAI 兼容协议的 tool_calls 与共享层 ToolCall 同构。
+		ToolCalls: cr.Choices[0].Message.ToolCalls,
 		Usage: provider.Usage{
 			InputTokens:  cr.Usage.PromptTokens,
 			OutputTokens: cr.Usage.CompletionTokens,
