@@ -1,6 +1,6 @@
 # Kraken LLM 开发进度与决策记录
 
-> 更新于 2026-12-24，分支 `dev/v0.4`，V0.4 收尾（thinking 落地 + 参数常量补齐）已完成。
+> 更新于 2026-12-24，分支 `dev/v0.4`，V0.5 前置地基（Role 扩展 + ToolCalls + Application 层）已完成。
 > 本文档记录各阶段已完成内容、过程中遗漏或踩到的问题、以及待决策事项。
 
 ---
@@ -9,18 +9,20 @@
 
 | 项 | 状态 |
 |---|---|
-| 分支 | `dev/v0.4`（V0.4 收尾已提交） |
-| 工作区 | 干净（thinking 落地 + 参数常量补齐已随 `5d86390` 提交） |
+| 分支 | `dev/v0.4`（V0.5 前置地基已提交） |
+| 工作区 | 干净（V0.5 前置地基已随 `c01fef0` 提交） |
 | 格式 / 静态检查 | `make check`（fmt-check → vet → test）全绿 |
 | 测试 | 7 个包全部通过，共 99 个测试函数 |
 | 依赖 | 仅 `gopkg.in/yaml.v3`（最小依赖） |
 | 工具链 | mise 固定 Go 1.27.1（`mise.toml`） |
-| 生产代码规模 | 约 1781 行（10 个文件，含 cmd 入口） |
+| 生产代码规模 | 约 1948 行（11 个文件，含 cmd 入口） |
 
 ### 提交历史
 
 | 提交 | 说明 |
 |---|---|
+| `c01fef0` | feat: V0.5 前置地基（Role 扩展 + Response.ToolCalls + Application 层） |
+| `78022ea` | docs: 同步 PROGRESS 提交历史与 V0.4 收尾状态 |
 | `5d86390` | feat: V0.4 收尾（thinking 落地 + 参数常量补齐 + kimi 深度思考兼容） |
 | `3fb0ac0` | feat: V0.4 常用参数扩展（top_p / top_k / service_tier） |
 | `c111405` | feat: V0.4 Model Registry 基础（别名/API Model ID/能力三态分离） |
@@ -241,6 +243,28 @@
 
 ---
 
+### 阶段 7：V0.5 前置地基（提交 `c01fef0`）
+
+V0.5 主线（Chat + function call + `-f` 文件上下文）开工前的地基改造，纯类型扩展与职责抽离，不改变现有 `ask` 命令行为。
+
+**已完成**
+
+| 能力 | 实现 |
+|---|---|
+| Role 扩展 | `RoleSystem` / `RoleTool` 常量补齐，为 function call 第二轮 tool 角色回填做准备（顶层 `Request.SystemInstruction` 保持不变，两者并存） |
+| 工具调用结构 | `FunctionCall`（name + arguments）/ `ToolCall`（id + type + function）共享结构，JSON 字段名与 OpenAI 兼容协议天然同构 |
+| Response 扩展 | `Response.ToolCalls` 字段，Provider 负责把自家协议 tool_calls 统一映射到共享结构 |
+| OpenAI tool_calls 透传 | `chatResponse` 解析 `tool_calls`，`Generate` 直接透传到 `Response.ToolCalls`（协议同构，无需转换） |
+| Application 层抽离 | 新增 `internal/cli/application.go`：`Prepare`（配置/模型/Provider/请求组装）与 `Run`（执行/流式/观测收敛）分离，`verbose` 门控日志走 stderr；CLI 层 `runAsk` 瘦身为 flag 解析 + 信号处理 |
+| Gemini 侧 | 本版不动：Gemini 工具调用为 `functionCall`（非 `tool_calls`），协议不同，V0.5 主线再接 |
+
+**设计约束**
+
+1. **前置地基零行为变更**：只加类型与抽层，不接入工具循环，`ask` 命令行为与既有测试完全不变。
+2. **Gemini 协议差异后置**：`functionCall` 映射留到 V0.5 主线，避免在无消费方的地基阶段引入半成品。
+
+---
+
 ## 三、待决策事项
 
 ### D1. 追踪与用量统计的实现范围（已决策：选 A）
@@ -372,7 +396,7 @@ V0.4 已落地 `-s`（system_instruction）与 `--stream`（stream）两个显�
 2. ~~V0.4 收尾 —— `thinking` 参数落地~~（已完成）。冒烟确认：`kimi-k3-1-pro-261024` 始终思考、不使用 thinking 参数；ark 侧 thinking 是对象 `{"type":"enabled"}` 而非字符串。已把 kimi 的 thinking 登记为 unsupported，`MarshalJSON` 做字符串→对象转换，`contentText` 兼容 content 数组。
 3. ~~D6 正式落笔~~（已完成：保持现状）。
 4. **V0.5 主线（新分支 `dev/v0.5`）**：Chat + function call + `-f` 文件上下文（D7 已决策并入）。
-   - 前置：`Role` 补 `tool`/`system`、`Response` 补 `ToolCalls`、CLI 抽离 Application 层。
+   - ~~前置：`Role` 补 `tool`/`system`、`Response` 补 `ToolCalls`、CLI 抽离 Application 层~~（已完成，提交 `c01fef0`）。
    - 主线：工具声明 → 调用解析 → 执行循环。
    - 追加：`thought` 思考内容展示（kimi 深度思考响应；V0.4 已做 content 数组兼容、暂忽略 thought，展示逻辑放本版）。
 
