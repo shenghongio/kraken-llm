@@ -46,6 +46,8 @@ func (a *App) Run(args []string) int {
 	switch args[0] {
 	case "ask":
 		return a.runAsk(args[1:])
+	case "chat":
+		return a.runChat(args[1:])
 	case "models":
 		return a.runModels(args[1:])
 	case "version":
@@ -60,13 +62,13 @@ func (a *App) Run(args []string) int {
 	}
 }
 
-// usage 输出命令总览。已实现 ask / models / version / help，
-// 其余子命令（chat 等）按版本路线图后续再封装。
+// usage 输出命令总览。已实现 ask / chat / models / version / help。
 func (a *App) usage() {
 	fmt.Fprintf(a.Stdout, `kraken - unified CLI for LLM providers
 
 Usage:
   kraken ask [flags] <prompt>
+  kraken chat [flags]
   kraken models [flags]
   kraken version
   kraken help
@@ -76,6 +78,12 @@ Flags for ask:
   -m, --model string    model name defined in config (default: config default_model)
   -s, --system string   system instruction prepended to the conversation
   --stream              stream the reply token by token
+  -v, --verbose         print request observability to Stderr
+
+Flags for chat:
+  -c, --config string   path to config file (default: config.yaml)
+  -m, --model string    model name defined in config (default: config default_model)
+  --session string      resume an existing session by id
   -v, --verbose         print request observability to Stderr
 `)
 }

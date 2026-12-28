@@ -63,7 +63,7 @@ func TestRunNoArgs(t *testing.T) {
 
 // TestRunUnknownCommand 验证未知命令被拒绝且提示用法。
 func TestRunUnknownCommand(t *testing.T) {
-	code, out := runApp(t, "chat")
+	code, out := runApp(t, "foo")
 	if code != exitUsage {
 		t.Fatalf("expected usage exit code, got %d", code)
 	}
@@ -123,7 +123,7 @@ func TestAskUnknownModel(t *testing.T) {
 // 早期前缀为 "kraken llm"，与 "ask: ..." 拼接后输出 "kraken llmask:"，
 // 两个词粘成一个不存在的单词。
 func TestErrorPrefixNoGlue(t *testing.T) {
-	code, out := runApp(t, "chat")
+	code, out := runApp(t, "foo")
 	if code != exitUsage {
 		t.Fatalf("expected usage exit code, got %d", code)
 	}

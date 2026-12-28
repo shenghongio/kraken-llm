@@ -32,6 +32,8 @@ type OpenAI struct {
 	Model      string
 	BaseURL    string
 	HTTPClient *http.Client
+	// timeout 是非流式请求(Generate)的总超时，流式正文不限时
+	timeout time.Duration
 }
 
 // New 构造一个 Provider 实例。
@@ -44,11 +46,21 @@ func New(apiKey, modelName, baseURL string, timeout time.Duration) *OpenAI {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
+	// http.Client.Timeout 是「总超时」，覆盖从建立连接到读完整个响应体的时长。
+	// 流式请求的正文是持续不断的 SSE 流，总时长不固定，用它会在长回复中途
+	// 被误杀（context deadline exceeded while reading body）。
+	// 因此拆成两层：
+	//   - Transport.ResponseHeaderTimeout 兜底「响应头迟迟不来」的挂起；
+	//   - 流式正文不设总时限，交给上层 context（Ctrl+C）取消；
+	//   - 非流式在 Generate 内用 context.WithTimeout 保持原有总超时语义
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = timeout
 	return &OpenAI{
 		APIKey:     apiKey,
 		Model:      modelName,
 		BaseURL:    baseURL,
-		HTTPClient: &http.Client{Timeout: timeout},
+		HTTPClient: &http.Client{Transport: transport},
+		timeout:    timeout,
 	}
 }
 
@@ -196,6 +208,10 @@ type streamChunk struct {
 // 翻译为 OpenAI 协议，并把结果归一化回 provider.Response。
 // 流式版本见 OpenStream，两者共享 buildRequest 与错误处理约定。
 func (o *OpenAI) Generate(ctx context.Context, req *provider.Request) (*provider.Response, error) {
+	// 非流式正文一次性读完，用总超时兜底，防止上游发完响应后卡住不发body
+	// 外部 ctx 若已有更早 deadline，WithTimeout 会自动取两者中更早的那个。
+	ctx, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
 	// 凭据与模型缺失属于配置错误，应在发请求前就失败
 	if o.APIKey == "" {
 		return nil, fmt.Errorf("openai: missing openai_api_key")

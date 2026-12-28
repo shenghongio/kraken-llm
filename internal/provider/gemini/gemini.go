@@ -31,6 +31,8 @@ type Gemini struct {
 	Model      string
 	BaseURL    string
 	HTTPClient *http.Client
+	// timeout 是非流式请求（Generate）的总超时；流式正文不限时
+	timeout time.Duration
 }
 
 // New 构造 Provider 实例。baseURL 为空时回落到 Google 官方地址；
@@ -42,11 +44,14 @@ func New(apiKey, modelName, baseURL string, timeout time.Duration) *Gemini {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = timeout
 	return &Gemini{
 		APIKey:     apiKey,
 		Model:      modelName,
 		BaseURL:    baseURL,
-		HTTPClient: &http.Client{Timeout: timeout},
+		HTTPClient: &http.Client{Transport: transport},
+		timeout:    timeout,
 	}
 }
 
@@ -100,6 +105,9 @@ type genResponse struct {
 // Generate 发起一次非流式对话请求，把统一的 provider.Request 翻译为
 // Gemini 协议，并把结果归一化回 provider.Response。
 func (g *Gemini) Generate(ctx context.Context, req *provider.Request) (*provider.Response, error) {
+	// 非流式正文一次性读完，用总超时兜底；外部 ctx 更早时取更早者。
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
 	// 凭据与模型缺失属于配置错误，在发请求前就失败
 	if g.APIKey == "" {
 		return nil, fmt.Errorf("gemini: missing api key")

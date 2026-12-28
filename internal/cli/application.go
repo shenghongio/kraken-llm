@@ -22,6 +22,9 @@ import (
 type session struct {
 	client  provider.Provider
 	resolve *model.Model
+	// models 是配置里的全部可用模型，供 /model 无参数时列出可选项，
+	// 避免用户切换模型时还要去翻配置文件里的 name。
+	models  []model.Model
 	request *provider.Request
 	rec     *requestRecord
 }
@@ -56,11 +59,12 @@ func (ap *Application) logf(format string, args ...any) {
 	fmt.Fprintf(ap.Stderr, "kraken: "+format+"\n", args...)
 }
 
-// Prepare 完成会话准备：加载配置 → 加载能力 → 解析模型 → 发送前校验 →
-// 取密钥 → 构造 Provider → 组装请求 → 创建观测记录。
-// 所有入参均为 CLI 已解析的原始值，Application 不触碰 flag 包。
+// prepareSession 完成会话准备的公共部分：加载配置 → 加载能力 → 解析模型 →
+// 发送前校验 → 取密钥 → 构造 Provider → 组装请求 → 创建观测记录。
+// messages 为初始消息列表：ask 传单条 user，chat 传 nil（历史由 ChatTurn 逐轮追加）。
+// stream 用于能力校验：ask 透传用户选择，chat 固定 true（多轮必须流式）。
 // 返回的 error 属于「用法/配置错误」，调用方应映射为 exitUsage。
-func (ap *Application) Prepare(cfgPath, modelName, system, prompt string, stream, verbose bool) (*session, error) {
+func (ap *Application) prepareSession(cfgPath, modelName, system string, messages []provider.Message, stream, verbose bool) (*session, error) {
 	ap.verbose = verbose
 
 	cfg, err := config.LoadConfig(cfgPath)
@@ -68,7 +72,7 @@ func (ap *Application) Prepare(cfgPath, modelName, system, prompt string, stream
 		// config 与 model 包的错误文本已自带类别前缀，这里不能再加。
 		return nil, err
 	}
-	ap.logf("ask: config loaded (%d models, default=%s)", len(cfg.Models), cfg.DefaultModel)
+	ap.logf("config loaded (%d models, default=%s)", len(cfg.Models), cfg.DefaultModel)
 
 	if err := model.LoadCapabilities(cfg.Capabilities); err != nil {
 		return nil, err
@@ -84,7 +88,7 @@ func (ap *Application) Prepare(cfgPath, modelName, system, prompt string, stream
 	if err != nil {
 		return nil, err
 	}
-	ap.logf("ask: resolved model %q (provider=%s, api_model=%s)", resolve.Name, resolve.Provider, resolve.ModelID)
+	ap.logf("resolved model %q (provider=%s, api_model=%s)", resolve.Name, resolve.Provider, resolve.ModelID)
 
 	// 发送前拦截明确不支持的参数，避免发出必然失败的请求；unknown 放行。
 	if err := validateCapabilities(model.Lookup(resolve.Capabilities), resolve, system != "", stream); err != nil {
@@ -99,7 +103,7 @@ func (ap *Application) Prepare(cfgPath, modelName, system, prompt string, stream
 	if err != nil {
 		return nil, err
 	}
-	ap.logf("ask: provider %q ready", resolve.Provider)
+	ap.logf("provider %q ready", resolve.Provider)
 
 	// 采样参数取模型级覆盖，未覆盖时回落全局配置。
 	maxTokens := cfg.MaxTokens()
@@ -120,7 +124,7 @@ func (ap *Application) Prepare(cfgPath, modelName, system, prompt string, stream
 	}
 
 	request := &provider.Request{
-		Messages:          []provider.Message{{Role: provider.RoleUser, Content: prompt}},
+		Messages:          messages,
 		MaxTokens:         maxTokens,
 		SystemInstruction: system,
 		Temperature:       temperature,
@@ -137,7 +141,18 @@ func (ap *Application) Prepare(cfgPath, modelName, system, prompt string, stream
 		Verbose:  verbose,
 	}
 
-	return &session{client: client, resolve: resolve, request: request, rec: rec}, nil
+	return &session{client: client, resolve: resolve, models: models, request: request, rec: rec}, nil
+}
+
+// Prepare 准备一次单轮 ask：复用 prepareSession，并追加单条 user 消息。
+func (ap *Application) Prepare(cfgPath, modelName, system, prompt string, stream, verbose bool) (*session, error) {
+	return ap.prepareSession(cfgPath, modelName, system, []provider.Message{{Role: provider.RoleUser, Content: prompt}}, stream, verbose)
+}
+
+// PrepareChat 准备一个多轮会话（初始历史为空），供 chat 命令复用。
+// 与 Prepare 的区别：不追加 user 消息；多轮必须流式，故能力校验固定 stream=true。
+func (ap *Application) PrepareChat(cfgPath, modelName, system string, verbose bool) (*session, error) {
+	return ap.prepareSession(cfgPath, modelName, system, nil, true, verbose)
 }
 
 // Run 执行一个已就绪的会话，返回进程退出码。
@@ -185,6 +200,38 @@ func (ap *Application) Run(ctx context.Context, s *session, stream bool) int {
 	return exitOK
 }
 
+// streamRecv 消费一个已经打开的流，吧增量文本写入stdout并积累全文返回，
+// 不负责 OpenStream与close,连接声明周期由调用方管理(defer Close)
+// rec 用于TTFT计时，返回assistant全文，结束原因，用量,
+// 出错时返回已累积的文本+error: io.EOF 视为正常结束，不作为 error 返回
+func (ap *Application) streamRecv(stream provider.Stream, rec *requestRecord) (text, finishReason string, usage *provider.Usage, err error) {
+	var b strings.Builder
+	for {
+		recv, err := stream.Recv()
+		// io.EOF表示上游已发完，不再视为错误
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return b.String(), finishReason, usage, err
+		}
+		// 增量文本直接写出,不再额外增加换行，否则文字会被拆分成多行
+		if recv.Text != "" {
+			fmt.Fprint(ap.Stdout, recv.Text)
+			b.WriteString(recv.Text)
+			// 首段非空为本到达时记录TTFT,markFirstText 内部保证只记录一次即可
+			rec.markFirstText(time.Now())
+		}
+		if recv.FinishReason != "" {
+			finishReason = recv.FinishReason
+		}
+		if recv.Usage != nil {
+			usage = recv.Usage
+		}
+	}
+	return b.String(), finishReason, usage, nil
+}
+
 // runStream 逐段接收并即时输出，避免等待完整响应。
 // 文本写 stdout，诊断写 stderr，与 Run 的非流式路径保持一致的分流约定。
 func (ap *Application) runStream(ctx context.Context, sp provider.StreamingProvider, req *provider.Request, rec *requestRecord) int {
@@ -207,43 +254,22 @@ func (ap *Application) runStream(ctx context.Context, sp provider.StreamingProvi
 		}
 	}()
 
-	var (
-		usage        *provider.Usage
-		finishReason string
-	)
-	for {
-		recv, err := stream.Recv()
-		// io.EOF 表示上游正常发完，不再视为错误。
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			// ctrl+c 与超时都会走到这里，给出可读提示而非原始 net 错误。
-			if ctx.Err() != nil {
-				// 正文可能停在半句，补一个换行避免后续提示粘在尾部。
-				fmt.Fprintln(ap.Stdout)
-				ap.errorf("ask: canceled")
-				rec.finish(statusCancelled, time.Now()).printIfVerbose(ap.Stderr)
-				return exitRuntime
-			}
-			ap.errorf("ask: provider: %v", err)
-			rec.finish(statusError, time.Now()).printIfVerbose(ap.Stderr)
+	// ask 已经即时输出，不需要在累积的全文，用_,忽略
+	_, finishReason, usage, err := ap.streamRecv(stream, rec)
+	if err != nil {
+		// ctrl+c 和请求超时都会走这里,给出刻度提示，而非原始net错误
+		if ctx.Err() != nil {
+			// 正文可能停在半句，补一个换行避免后续提示粘在尾部
+			fmt.Fprintln(ap.Stdout)
+			ap.errorf("ask: canceled")
+			rec.finish(statusCancelled, time.Now()).printIfVerbose(ap.Stderr)
 			return exitRuntime
 		}
-		// 增量文本直接写出，不额外增加换行，否则文字会被拆成多行。
-		if recv.Text != "" {
-			fmt.Fprint(ap.Stdout, recv.Text)
-			// 首段非空文本到达时记录 TTFT，用独立布尔保证只记录一次。
-			rec.markFirstText(time.Now())
-		}
-		if recv.FinishReason != "" {
-			finishReason = recv.FinishReason
-		}
-		if recv.Usage != nil {
-			usage = recv.Usage
-		}
+		ap.errorf("ask: provider: %v", err)
+		rec.finish(statusError, time.Now()).printIfVerbose(ap.Stderr)
+		return exitRuntime
 	}
-	// 流结束后补一个换行，让终端提示符回到下一行。
+	// 流结束后补一个换行，让终端提示符回到下一行
 	fmt.Fprintln(ap.Stdout)
 
 	// 结束原因非正常值时提示，避免误以为拿到半截回答却以为已说完。
@@ -261,6 +287,80 @@ func (ap *Application) runStream(ctx context.Context, sp provider.StreamingProvi
 	}
 	rec.finish(statusOK, time.Now()).printIfVerbose(ap.Stderr)
 	return exitOK
+}
+
+// ChatTurn 执行一轮对话：把 user 文本追加进历史，流式输出并返回 assistant 全文，
+// 成功时把 assistant 全文追加回历史，下一轮自动携带完整上下文。
+// 失败（含取消）时回滚本轮刚追加的 user 消息，保证历史始终 user/assistant 配对。
+// 返回 error 表示本轮未成功完成，调用方据此决定重试或退出。
+func (ap *Application) ChatTurn(ctx context.Context, s *session, userText string) (string, error) {
+	s.request.Messages = append(s.request.Messages, provider.Message{Role: provider.RoleUser, Content: userText})
+	// 失败回滚：任何错误路径都要撤掉刚追加的 user 消息。
+	rollback := func() {
+		if len(s.request.Messages) > 0 {
+			s.request.Messages = s.request.Messages[:len(s.request.Messages)-1]
+		}
+	}
+	streamer, ok := s.client.(provider.StreamingProvider)
+	if !ok {
+		rollback()
+		return "", fmt.Errorf("provider %q does not support streaming", s.resolve.Provider)
+	}
+	// 每轮一条独立观测记录，与 ask 单轮同构，复用同一统计行格式。
+	rec := &requestRecord{
+		Provider: s.resolve.Provider,
+		Model:    s.resolve.Name,
+		Start:    time.Now(),
+		Verbose:  ap.verbose,
+	}
+
+	stream, err := streamer.OpenStream(ctx, s.request)
+	if err != nil {
+		rollback()
+		if ctx.Err() != nil {
+			return "", err
+		}
+		ap.errorf("chat: provider: %v", err)
+		rec.finish(statusError, time.Now()).printIfVerbose(ap.Stderr)
+		return "", err
+	}
+	defer func() {
+		if cerr := stream.Close(); cerr != nil {
+			ap.errorf("chat: warn: failed to close stream: %v", cerr)
+		}
+	}()
+
+	text, finishReason, usage, err := ap.streamRecv(stream, rec)
+	if err != nil {
+		rollback()
+		if ctx.Err() != nil {
+			fmt.Fprintln(ap.Stdout)
+			ap.errorf("chat: canceled")
+			rec.finish(statusCancelled, time.Now()).printIfVerbose(ap.Stderr)
+			return text, err
+		}
+		ap.errorf("chat: provider: %v", err)
+		rec.finish(statusError, time.Now()).printIfVerbose(ap.Stderr)
+		return text, err
+	}
+	fmt.Fprintln(ap.Stdout)
+
+	// 与 ask 的提示不同：chat 截断后可「续写」，因此文案引导用户继续，而非只报「截断」。
+	if isTruncated(finishReason) {
+		ap.errorf("chat: warn: 回复未正常结束 (finishReason=%s)，可输入「继续」续写", finishReason)
+	}
+	if usage != nil {
+		rec.Usage = &UsageView{
+			InputTokens:  usage.InputTokens,
+			OutputTokens: usage.OutputTokens,
+			TotalTokens:  usage.TotalTokens,
+		}
+	}
+	rec.finish(statusOK, time.Now()).printIfVerbose(ap.Stderr)
+
+	// 追加 assistant 全文进历史，下一轮自动带上完整上下文。
+	s.request.Messages = append(s.request.Messages, provider.Message{Role: provider.RoleAssistant, Content: text})
+	return text, nil
 }
 
 // isTruncated 判断结束原因是否表示回答可能不完整。

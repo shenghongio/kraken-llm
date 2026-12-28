@@ -280,8 +280,15 @@ func TestNewDefaults(t *testing.T) {
 	if g.BaseURL != defaultBaseURL {
 		t.Errorf("BaseURL = %q, 期望 %q", g.BaseURL, defaultBaseURL)
 	}
-	if g.HTTPClient.Timeout != 120*time.Second {
-		t.Errorf("Timeout = %v, 期望 120s", g.HTTPClient.Timeout)
+	//if g.HTTPClient.Timeout != 120*time.Second {
+	//	t.Errorf("Timeout = %v, 期望 120s", g.HTTPClient.Timeout)
+	//}
+	tr, ok := g.HTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", g.HTTPClient.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 120*time.Second {
+		t.Errorf("ResponseHeaderTimeout = %v, 期望 120s", tr.ResponseHeaderTimeout)
 	}
 }
 

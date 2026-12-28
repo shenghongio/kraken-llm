@@ -265,6 +265,38 @@ V0.5 主线（Chat + function call + `-f` 文件上下文）开工前的地基�
 
 ---
 
+### 阶段 8：V0.5 Chat 多轮会话
+
+V0.5 主线 Step 2：交互式多轮对话落地。会话用 JSON 文件持久化到 `~/.kraken/sessions/`（不引入 SQLite）；`ask` 单轮与 `chat` 多轮共用 Application 层 `Prepare`/`Run`，不复制执行逻辑。
+
+**已完成**
+
+| 能力 | 实现 |
+|---|---|
+| chat 子命令 | `kraken chat [flags]`，REPL 循环逐轮调用 `ChatTurn` |
+| 会话持久化 | `chatSession` JSON 快照存 `~/.kraken/sessions/<id>.json`，`--session <id>` 恢复 |
+| 交互命令 | `/help` `/exit` `/quit` `/clear` `/model [alias]` |
+| /model 列表 | 无参数时列出全部可用模型并标记当前项，切换时无需翻配置里的 name |
+| 历史回填与回滚 | `ChatTurn` 成功追加 user/assistant 配对；失败回滚本轮 user，保证历史始终配对 |
+| 截断续写提示 | chat 截断提示引导「输入『继续』续写」，区别于 ask 的「可能被截断」 |
+| 流式超时修复 | `http.Client.Timeout`（总超时）拆为 `Transport.ResponseHeaderTimeout`（兜底响应头挂起）+ 非流式 `Generate` 内 `context.WithTimeout`（保留总超时），流式正文不限时、交给 Ctrl+C |
+
+**设计约束**
+
+1. **渐进式演进**：不破坏 `ask` 现有行为；chat 复用 `prepareSession`/`streamRecv`。
+2. **会话只存可见文本历史**：不存 Provider 私有结构（隐藏推理块），保证切换模型后仍能重建上下文。
+3. **stdout 纯净**：正文与命令结果走 stdout，诊断与观测走 stderr；提示符 `> ` 归 stderr（UI 装饰）。
+
+**待办（后续增量）**
+
+- **readline 历史 / 行编辑**：当前用 `bufio.Scanner` 无 ↑/↓ 历史与行编辑；计划引入 chzyer/readline，历史持久化 `~/.kraken/history`，并重排 Ctrl+C 语义（读行时清空行、请求中才取消）。
+- function call 工具循环（Step 3）。
+- thought 思考内容展示（V0.5）。
+- `-f` 文件上下文（已移出本计划，后续单独设计）。
+- `chat_test.go` 单元测试（ChatTurn 追加/回滚、handleChatCommand、sessionStore 往返）。
+
+---
+
 ## 三、待决策事项
 
 ### D1. 追踪与用量统计的实现范围（已决策：选 A）

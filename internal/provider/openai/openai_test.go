@@ -266,9 +266,16 @@ func TestNewDefaults(t *testing.T) {
 	if o.BaseURL != defaultBaseURL {
 		t.Fatalf("expected default base url, got %q", o.BaseURL)
 	}
-	if o.HTTPClient.Timeout != 120*time.Second {
-		t.Fatalf("expected 120s default timeout, got %v", o.HTTPClient.Timeout)
+	tr, ok := o.HTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected http.Transport, got %T", o.HTTPClient.Transport)
 	}
+	if tr.ResponseHeaderTimeout != 120*time.Second {
+		t.Fatalf("expected response header timeout 120s, got %v", tr.ResponseHeaderTimeout)
+	}
+	//if o.HTTPClient.Timeout != 120*time.Second {
+	//	t.Fatalf("expected 120s default timeout, got %v", o.HTTPClient.Timeout)
+	//}
 }
 
 // TestOpenStreamSuccess 校验流式链路：请求体必须带 stream 与 stream_options，
