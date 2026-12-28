@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -28,15 +29,19 @@ type chatSession struct {
 
 // chatHelpText 是 /help 输出的命令说明。
 const chatHelpText = `聊天命令：
-  /help            显示本帮助
-  /exit, /quit     退出会话
-  /clear           清空当前对话上下文
-  /model           显示当前模型
-  /model <alias>   切换到指定模型（保留对话历史）
+  /help                显示本帮助
+  /exit, /quit         退出会话（裸 exit / quit 亦可）
+  /clear               清空当前对话上下文
+  /model               显示当前模型
+  /model <alias>       切换到指定模型（保留对话历史）
+  /session             列出历史会话
+  /session new         新建一个会话
+  /session switch <id> 切换到指定会话
+  /session delete <id> 删除指定会话
 `
 
 // runChat 执行交互式多轮对话：REPL 循环读取用户输入，逐轮调用 ChatTurn。
-// 支持 /help /exit /clear /model 命令，每轮后把会话持久化到 ~/.kraken/sessions/<id>.json。
+// 支持 /help /exit /clear /model /session 命令，每轮后把会话持久化到 ~/.kraken/sessions/<id>.json。
 // Ctrl+C（SIGINT）取消当前请求并安全退出；Ctrl+D（EOF）正常退出。
 func (a *App) runChat(args []string) int {
 	fs := flag.NewFlagSet("chat", flag.ContinueOnError)
@@ -96,13 +101,22 @@ func (a *App) runChat(args []string) int {
 		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
+			// 空行后补一个换行，避免粘贴内容带空行时下一轮提示符粘连成 "> >"。
+			fmt.Fprintln(a.Stderr)
 			continue
+		}
+		// 裸 exit/quit 与 /exit /quit 等价，降低退出门槛、更符合直觉。
+		if line == "exit" || line == "quit" {
+			break
 		}
 		// 以 / 开头的输入按命令处理，其余视为对话内容。
 		if strings.HasPrefix(line, "/") {
-			newS, quit := a.handleChatCommand(app, s, sess, line, *configPath, *verbose)
+			newS, newSess, quit := a.handleChatCommand(app, s, sess, store, line, *configPath, *verbose)
 			if newS != nil {
 				s = newS
+			}
+			if newSess != nil {
+				sess = newSess
 			}
 			if quit {
 				break
@@ -130,18 +144,21 @@ func (a *App) runChat(args []string) int {
 			a.errorf("chat: warn: failed to save session: %v", err)
 		}
 	}
+	// 退出前打印会话 ID，方便下次用 --session 恢复。
+	fmt.Fprintf(a.Stderr, "会话 id: %s（下次可用 --session %s 恢复）\n", sess.ID, sess.ID)
 	return exitOK
 }
 
-// handleChatCommand 处理 /help /exit /clear /model 命令。
-// 返回新的 session 指针（/model 切换时替换，其余返回原指针）与是否退出。
-func (a *App) handleChatCommand(app *Application, s *session, sess *chatSession, line, cfgPath string, verbose bool) (*session, bool) {
+// handleChatCommand 处理 /help /exit /clear /model /session 命令。
+// 返回三个值：新的 session（/model 或 /session switch 切换时替换，其余返回原指针）、
+// 新的 chatSession（/session new/switch 时替换，其余返回 nil）、是否退出。
+func (a *App) handleChatCommand(app *Application, s *session, sess *chatSession, store *sessionStore, line, cfgPath string, verbose bool) (*session, *chatSession, bool) {
 	fields := strings.Fields(line)
 	switch fields[0] {
 	case "/help":
 		fmt.Fprint(a.Stdout, chatHelpText)
 	case "/exit", "/quit":
-		return s, true
+		return s, nil, true
 	case "/clear":
 		// 只清空内存与快照里的可见历史，不删除会话文件本身。
 		s.request.Messages = nil
@@ -159,23 +176,153 @@ func (a *App) handleChatCommand(app *Application, s *session, sess *chatSession,
 				}
 				fmt.Fprintf(a.Stdout, "%s%-24s %s\n", marker, m.Name, m.Provider)
 			}
-			return s, false
+			return s, nil, false
 		}
 		// 切换模型：保留可见历史，按新模型重新组装 Provider 与请求。
 		newS, err := app.PrepareChat(cfgPath, fields[1], "", verbose)
 		if err != nil {
 			a.errorf("chat: %v", err)
-			return s, false
+			return s, nil, false
 		}
 		newS.request.Messages = s.request.Messages
 		sess.Model = newS.resolve.Name
 		sess.UpdatedAt = time.Now()
 		fmt.Fprintf(a.Stdout, "已切换到模型: %s\n", newS.resolve.Name)
-		return newS, false
+		return newS, nil, false
+	case "/session":
+		return a.handleSessionCommand(app, s, sess, store, fields, cfgPath, verbose)
 	default:
 		fmt.Fprintf(a.Stderr, "未知命令: %s（输入 /help 查看可用命令）\n", fields[0])
 	}
-	return s, false
+	return s, nil, false
+}
+
+// handleSessionCommand 处理 /session 子命令：list / new / switch / delete。
+func (a *App) handleSessionCommand(app *Application, s *session, sess *chatSession, store *sessionStore, fields []string, cfgPath string, verbose bool) (*session, *chatSession, bool) {
+	sub := "list"
+	if len(fields) > 1 {
+		sub = fields[1]
+	}
+	switch sub {
+	case "list", "ls":
+		sessions, err := store.list()
+		if err != nil {
+			a.errorf("chat: %v", err)
+			return s, nil, false
+		}
+		// 当前会话尚未落盘（刚 new 还没产生对话）时，也并入列表，保证 * 能标记到它。
+		seen := false
+		for _, ss := range sessions {
+			if ss.ID == sess.ID {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			sessions = append(sessions, *sess)
+			sort.Slice(sessions, func(i, j int) bool { return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt) })
+		}
+		if len(sessions) == 0 {
+			fmt.Fprintln(a.Stdout, "（暂无历史会话）")
+			return s, nil, false
+		}
+		fmt.Fprintln(a.Stdout, "历史会话（* 为当前）：")
+		for _, ss := range sessions {
+			marker := "  "
+			if ss.ID == sess.ID {
+				marker = "* "
+			}
+			model := ss.Model
+			if model == "" {
+				model = "-"
+			}
+			title := sessionTitle(ss.Messages)
+			if title == "" {
+				title = "（无内容）"
+			}
+			fmt.Fprintf(a.Stdout, "%s%-20s %s  %-18s %2d 条消息  %s\n",
+				marker, ss.ID, ss.UpdatedAt.Format("2006-01-02 15:04:05"), model, len(ss.Messages), title)
+		}
+		return s, nil, false
+
+	case "new":
+		now := time.Now()
+		newSess := &chatSession{
+			ID:        fmt.Sprintf("%d", now.UnixNano()),
+			Model:     sess.Model,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		// 新会话从空历史开始，当前模型与 Provider 保持不变。
+		s.request.Messages = nil
+		fmt.Fprintf(a.Stdout, "已新建会话: %s\n", newSess.ID)
+		return s, newSess, false
+
+	case "switch", "use":
+		if len(fields) < 3 {
+			fmt.Fprintln(a.Stderr, "用法: /session switch <id>")
+			return s, nil, false
+		}
+		id := fields[2]
+		loaded, err := store.load(id)
+		if err != nil {
+			a.errorf("chat: %v", err)
+			return s, nil, false
+		}
+		// 会话记录了当时的模型名；与当前不一致时按会话模型重新组装 Provider。
+		if loaded.Model != "" && loaded.Model != s.resolve.Name {
+			newS, err := app.PrepareChat(cfgPath, loaded.Model, "", verbose)
+			if err != nil {
+				a.errorf("chat: %v", err)
+				return s, nil, false
+			}
+			// 深拷贝，避免与 sess 里的 loaded.Messages 共享底层数组被后续 append 污染。
+			newS.request.Messages = append([]provider.Message(nil), loaded.Messages...)
+			fmt.Fprintf(a.Stdout, "已切换到会话 %s（模型 %s，%d 条消息）\n", loaded.ID, newS.resolve.Name, len(loaded.Messages))
+			return newS, loaded, false
+		}
+		s.request.Messages = append([]provider.Message(nil), loaded.Messages...)
+		fmt.Fprintf(a.Stdout, "已切换到会话 %s（%d 条消息）\n", loaded.ID, len(loaded.Messages))
+		return s, loaded, false
+
+	case "delete", "rm", "del":
+		if len(fields) < 3 {
+			fmt.Fprintln(a.Stderr, "用法: /session delete <id>")
+			return s, nil, false
+		}
+		id := fields[2]
+		if id == sess.ID {
+			fmt.Fprintln(a.Stderr, "不能删除当前会话；请先 /session new 或 /session switch 到其他会话")
+			return s, nil, false
+		}
+		if err := store.delete(id); err != nil {
+			a.errorf("chat: %v", err)
+			return s, nil, false
+		}
+		fmt.Fprintf(a.Stdout, "已删除会话: %s\n", id)
+		return s, nil, false
+
+	default:
+		fmt.Fprintln(a.Stderr, "用法: /session [list|new|switch <id>|delete <id>]")
+		return s, nil, false
+	}
+}
+
+// sessionTitle 提取会话第一条用户消息作为标题预览，折叠空白并截断，避免换行破坏列表排版。
+func sessionTitle(msgs []provider.Message) string {
+	for _, m := range msgs {
+		if m.Role != provider.RoleUser {
+			continue
+		}
+		s := strings.Join(strings.Fields(m.Content), " ")
+		const maxRunes = 32
+		r := []rune(s)
+		if len(r) > maxRunes {
+			return string(r[:maxRunes]) + "…"
+		}
+		return s
+	}
+	return ""
 }
 
 // sessionStore 负责会话 JSON 文件的读写，目录固定在 ~/.kraken/sessions。
@@ -197,16 +344,7 @@ func newSessionStore() *sessionStore {
 // 加载失败（不存在/损坏）直接报错，让用户明确知道无法恢复，而不是静默新建。
 func (st *sessionStore) loadOrCreate(id, model string) (*chatSession, error) {
 	if id != "" {
-		path := filepath.Join(st.dir, id+".json")
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("config: load session %s: %w", id, err)
-		}
-		var s chatSession
-		if err := json.Unmarshal(b, &s); err != nil {
-			return nil, fmt.Errorf("config: parse session %s: %w", id, err)
-		}
-		return &s, nil
+		return st.load(id)
 	}
 
 	now := time.Now()
@@ -216,6 +354,72 @@ func (st *sessionStore) loadOrCreate(id, model string) (*chatSession, error) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}, nil
+}
+
+// load 加载指定 id 的会话，不存在或损坏时返回错误。
+func (st *sessionStore) load(id string) (*chatSession, error) {
+	if !validSessionID(id) {
+		return nil, fmt.Errorf("config: invalid session id %q", id)
+	}
+	path := filepath.Join(st.dir, id+".json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("config: load session %s: %w", id, err)
+	}
+	var s chatSession
+	if err := json.Unmarshal(b, &s); err != nil {
+		return nil, fmt.Errorf("config: parse session %s: %w", id, err)
+	}
+	return &s, nil
+}
+
+// list 列出目录下全部会话，按更新时间倒序；目录不存在时视为空。
+func (st *sessionStore) list() ([]chatSession, error) {
+	entries, err := os.ReadDir(st.dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []chatSession
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(st.dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var s chatSession
+		if err := json.Unmarshal(b, &s); err != nil {
+			continue
+		}
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	return out, nil
+}
+
+// delete 删除指定 id 的会话文件。
+func (st *sessionStore) delete(id string) error {
+	if !validSessionID(id) {
+		return fmt.Errorf("config: invalid session id %q", id)
+	}
+	return os.Remove(filepath.Join(st.dir, id+".json"))
+}
+
+// validSessionID 限制会话 ID 只含字母数字与 - _，防止路径穿越（如 ../../etc）。
+func validSessionID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // save 把会话写入 <dir>/<id>.json，目录不存在时先创建。
