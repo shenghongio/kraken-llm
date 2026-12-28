@@ -81,7 +81,7 @@ armlinux32:
 test:
 	@echo "$(BOLD)==> test$(RST)   $(DIM)$(PKG)$(RST)"
 	$(REQUIRE_GO)
-	@$(GO) test $(PKG) -count=1
+	@$(GO) test $(PKG) -count=1 -race --json
 	@echo "    $(GRN)PASS$(RST) 全部测试通过"
 
 # ------------------------------------------------------------------ vet

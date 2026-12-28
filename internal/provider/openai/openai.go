@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/shenghongio/kraken-llm/internal/provider"
@@ -31,6 +32,8 @@ type OpenAI struct {
 	Model      string
 	BaseURL    string
 	HTTPClient *http.Client
+	// timeout 是非流式请求(Generate)的总超时，流式正文不限时
+	timeout time.Duration
 }
 
 // New 构造一个 Provider 实例。
@@ -43,11 +46,21 @@ func New(apiKey, modelName, baseURL string, timeout time.Duration) *OpenAI {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
+	// http.Client.Timeout 是「总超时」，覆盖从建立连接到读完整个响应体的时长。
+	// 流式请求的正文是持续不断的 SSE 流，总时长不固定，用它会在长回复中途
+	// 被误杀（context deadline exceeded while reading body）。
+	// 因此拆成两层：
+	//   - Transport.ResponseHeaderTimeout 兜底「响应头迟迟不来」的挂起；
+	//   - 流式正文不设总时限，交给上层 context（Ctrl+C）取消；
+	//   - 非流式在 Generate 内用 context.WithTimeout 保持原有总超时语义
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = timeout
 	return &OpenAI{
 		APIKey:     apiKey,
 		Model:      modelName,
 		BaseURL:    baseURL,
-		HTTPClient: &http.Client{Timeout: timeout},
+		HTTPClient: &http.Client{Transport: transport},
+		timeout:    timeout,
 	}
 }
 
@@ -69,6 +82,43 @@ type chatRequest struct {
 	Stream bool `json:"stream,omitempty"`
 	// StreamOptions 让上游在流末尾附带usage
 	StreamOptions *streamOptions `json:"stream_options,omitempty"`
+	// Params 是 Provider 级透传参数（如 reasoning_effort / thinking / service_tier），
+	// 序列化时由 MarshalJSON 平铺到 body 顶层。
+	Params map[string]string `json:"-"`
+	// TopP 是核采样参数；OpenAI 协议无 top_k，故此处不加 TopK。
+	TopP float64 `json:"top_p,omitempty"`
+}
+
+// MarshalJSON吧Params 平铺到请求体顶层，与股东字段合并，
+// 固定字段优先: Params中与固定字段同名的键会被跳过.
+// 避免透传覆盖 model / max_tokens 等核心字段。
+func (r *chatRequest) MarshalJSON() ([]byte, error) {
+	type alias chatRequest //别名不携带方法，避免递归调用自身
+	base, err := json.Marshal(alias(*r))
+	if err != nil {
+		return nil, err
+	}
+	if len(r.Params) == 0 {
+		return base, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(base, &m); err != nil {
+		return nil, err
+	}
+	for k, v := range r.Params {
+		if _, exists := m[k]; exists {
+			continue
+		}
+		// thinking 在 ark（火山方舟）协议里是对象类型 openapi.Thinking，
+		// 而非字符串：{"type":"enabled"}。config 里透传的是字符串值，
+		// 这里做字符串 → 对象的协议转换；其余参数照常平铺字符串。
+		if k == "thinking" {
+			m[k] = map[string]string{"type": v}
+			continue
+		}
+		m[k] = v
+	}
+	return json.Marshal(m)
 }
 
 // streamOptions 是流式请求的附加选项
@@ -81,7 +131,17 @@ type streamOptions struct {
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Content string `json:"content"`
+			// Content 有两种形态：
+			//   - 纯文本模型：字符串，如 "hello"
+			//   - 深度思考模型（thinking: enabled）：数组，
+			//     [{"type":"text","text":"..."},{"type":"thought","signature":"...","summary":[...]}]
+			// 用 RawMessage 保留原始 JSON，统一交给 contentText 提取正文，
+			// 避免声明为 string 时数组形态直接 Unmarshal 报错。
+			Content json.RawMessage `json:"content"`
+			// ToolCalls 仅在 function call 场景出现。provider.ToolCall 的 JSON 字段名
+			// （id/type/function/name/arguments）与 OpenAI 兼容协议天然一致，
+			// 直接复用共享层结构，无需再定义包内私有结构。
+			ToolCalls []provider.ToolCall `json:"tool_calls"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -92,11 +152,48 @@ type chatResponse struct {
 	} `json:"usage"`
 }
 
+// contentBlock 是深度思考模式下content 数组的单个元素
+// 本版只提取正文 text 块，thought 块的 summary 仅声明结构占位，
+// 暂不并入正文（思考内容是否展示留待 V0.5）
+type contentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+	// summary 是 thought 块的思考摘要，本版不读取内容，仅保证结构兼容。
+	Summary json.RawMessage `json:"summary"`
+}
+
+// contentText 从 content 的 RawMessage 提取正文文本：
+//   - 字符串形态：原样返回（纯文本模型）；
+//   - 数组形态：只拼接 type == "text" 的块，thought 块忽略；
+//   - null / 空 / 无法识别的形态：保守返回空串，不报错。
+func contentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var blocks []contentBlock
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, blk := range blocks {
+		if blk.Type == "text" {
+			b.WriteString(blk.Text)
+		}
+	}
+	return b.String()
+}
+
 // streamChunk 是流式响应中的单段，增量文本在 choices[0].delta.content 上。
 type streamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content string `json:"content"`
+			// Content 与 chatResponse.Message.Content 同源：纯文本模型是字符串，
+			// 深度思考模型可能是含 thought 块的数组，统一用 contentText 提取。
+			Content json.RawMessage `json:"content"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -111,6 +208,10 @@ type streamChunk struct {
 // 翻译为 OpenAI 协议，并把结果归一化回 provider.Response。
 // 流式版本见 OpenStream，两者共享 buildRequest 与错误处理约定。
 func (o *OpenAI) Generate(ctx context.Context, req *provider.Request) (*provider.Response, error) {
+	// 非流式正文一次性读完，用总超时兜底，防止上游发完响应后卡住不发body
+	// 外部 ctx 若已有更早 deadline，WithTimeout 会自动取两者中更早的那个。
+	ctx, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
 	// 凭据与模型缺失属于配置错误，应在发请求前就失败
 	if o.APIKey == "" {
 		return nil, fmt.Errorf("openai: missing openai_api_key")
@@ -158,10 +259,11 @@ func (o *OpenAI) Generate(ctx context.Context, req *provider.Request) (*provider
 		return nil, fmt.Errorf("openai: empty choices")
 	}
 
-	// TODO: 已知待完善点：仅取第一个 choice，也未统计真实耗时（§18 用量与状态字段）。
 	return &provider.Response{
-		Text:         cr.Choices[0].Message.Content,
+		Text:         contentText(cr.Choices[0].Message.Content),
 		FinishReason: cr.Choices[0].FinishReason,
+		// ToolCalls 直接透传：OpenAI 兼容协议的 tool_calls 与共享层 ToolCall 同构。
+		ToolCalls: cr.Choices[0].Message.ToolCalls,
 		Usage: provider.Usage{
 			InputTokens:  cr.Usage.PromptTokens,
 			OutputTokens: cr.Usage.CompletionTokens,
@@ -177,6 +279,8 @@ func (o *OpenAI) buildRequest(req *provider.Request, stream bool) (*chatRequest,
 		Model:       o.Model,
 		MaxTokens:   req.MaxTokens,
 		Temperature: req.Temperature,
+		TopP:        req.TopP,
+		Params:      req.Params,
 	}
 	// 流式时必须显式请求用量，否则末尾不带 usage，无法统计 token。
 	if stream {
@@ -240,7 +344,7 @@ func (s *openaiStream) Recv() (*provider.StreamEvent, error) {
 		out := &provider.StreamEvent{}
 		// 首段可能只带 role 而无 content，此时 Text 为空属正常。
 		if len(chunk.Choices) > 0 {
-			out.Text = chunk.Choices[0].Delta.Content
+			out.Text = contentText(chunk.Choices[0].Delta.Content)
 			out.FinishReason = chunk.Choices[0].FinishReason
 		}
 		// 用量仅出现一次，部分端点会单独发一段 choices 为空的用量段。

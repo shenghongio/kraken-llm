@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/shenghongio/kraken-llm/internal/model"
 )
 
 // runApp 用内存 buffer 跑一次 CLI，返回退出码与全部输出。
@@ -61,7 +63,7 @@ func TestRunNoArgs(t *testing.T) {
 
 // TestRunUnknownCommand 验证未知命令被拒绝且提示用法。
 func TestRunUnknownCommand(t *testing.T) {
-	code, out := runApp(t, "chat")
+	code, out := runApp(t, "foo")
 	if code != exitUsage {
 		t.Fatalf("expected usage exit code, got %d", code)
 	}
@@ -121,7 +123,7 @@ func TestAskUnknownModel(t *testing.T) {
 // 早期前缀为 "kraken llm"，与 "ask: ..." 拼接后输出 "kraken llmask:"，
 // 两个词粘成一个不存在的单词。
 func TestErrorPrefixNoGlue(t *testing.T) {
-	code, out := runApp(t, "chat")
+	code, out := runApp(t, "foo")
 	if code != exitUsage {
 		t.Fatalf("expected usage exit code, got %d", code)
 	}
@@ -488,5 +490,33 @@ func TestAskNonStreamTruncationNotice(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "截断") {
 		t.Errorf("stderr should warn about truncation, got %q", stderr)
+	}
+}
+
+// TestValidateCapabilities 验证能力校验：unsupported 拦截、supported/未使用放行。
+func TestValidateCapabilities(t *testing.T) {
+	caps := &model.Capabilities{Params: map[string]model.ParamSpec{
+		model.ParamSystemInstruction: model.ParamSpec{State: model.CapUnsupported},
+		model.ParamStream:            model.ParamSpec{State: model.CapSupported},
+	}}
+	// 明确不支持 + 显式使用：拦截并报错
+	m := &model.Model{Name: "m"}
+	if err := validateCapabilities(caps, m, true, false); err == nil {
+		t.Error("expected error for unsupported system instruction")
+	}
+	// 明确支持 + 显式使用：放行
+	if err := validateCapabilities(caps, m, false, true); err != nil {
+		t.Errorf("unexpected error for supported stream: %v", err)
+	}
+	// 能力不支持但未显式使用：不拦截
+	if err := validateCapabilities(caps, m, false, false); err != nil {
+		t.Errorf("unexpected error for unused params: %v", err)
+	}
+}
+
+// TestValidateCapabilitiesNil 验证 nil 能力视为全部 unknown，放行不报错。
+func TestValidateCapabilitiesNil(t *testing.T) {
+	if err := validateCapabilities(nil, &model.Model{Name: "m"}, true, true); err != nil {
+		t.Errorf("unexpected error for nil capabilities: %v", err)
 	}
 }

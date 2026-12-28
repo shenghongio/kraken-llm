@@ -34,3 +34,6 @@ sessions/
 .idea/
 .vscode/
 .DS_Store
+
+# AI 助手指南（本地使用，不入库）
+AGENTS.md

@@ -29,16 +29,86 @@ providers:
 
 # 模型声明。name 必须在全局唯一（重名会在启动时被拒绝）。
 # 不要在模型里写 default 字段——默认模型只由顶层 default_model 决定。
+#
+# V0.4 起三个字段分离（model / capabilities 均可留空，留空自动回退）：
+#   name          CLI 使用的别名（-m 指定、models 展示）
+#   model         实际发给厂商 API 的模型标识，留空回退到 name
+#   capabilities  能力引用键，留空回退到 model
 models:
   - name: gpt-4o
     provider: openai
 
-  - name: doubao-seed-1-6-250615
+  - name: doubao-lite
+    model: doubao-seed-2-0-lite-260428
     provider: ark
+    params:
+      reasoning_effort: high      # 取值必须在 capabilities 允许集合内
+      service_tier: fast
 
-  # Gemini 的模型名写裸名即可，代码内部会拼接 /models/{name}:generateContent。
-  # - name: gemini-3.5-flash-lite
-  #   provider: gemini
+  # Gemini 的别名与 API Model ID 分离示例：
+  # CLI 用 -m gemini-flash，实际请求发送 gemini-2.5-flash。
+  - name: gemini-flash
+    provider: gemini
+    model: gemini-2.5-flash
+    capabilities: gemini-2.5-flash
+    temperature: 0.7
+    top_p: 0.9
+    params:
+      service_tier: standard      # 取值必须在 capabilities 允许集合内（flex/standard/priority）
+
+# 能力注册表：键为精确 API Model ID（对应 models 里 model 字段的值，不是别名）。
+# 单个参数支持两种写法：
+#   标量（简写三态）：temperature: unsupported
+#   映射（取值+默认值）：reasoning_effort: {values: [...], default: medium}
+# 未列出的模型或参数按 unknown 处理（放行），只有 unsupported 或取值越界才拦截。
+#
+# 下面的真实条目来源：火山方舟 / GLM / DeepSeek / Kimi 各模型参数文档，核实日期 2026-12-21。
+# 只登记「有明确依据」的取值差异；拿不准的参数不要写，保持 unknown 放行。
+capabilities:
+  # reasoning_effort 全集：none / minimal / low / medium / high / xhigh / max，各模型只支持子集。
+  doubao-seed-2-0-lite-260428:
+    reasoning_effort:
+      values: [low, medium, high, minimal]
+      default: medium
+    service_tier:
+      values: [fast, auto, default]
+      default: auto
+
+  doubao-seed-2-1-lite-260915:
+    service_tier:
+      values: [fast, auto, default]
+
+  doubao-seed-2-1-turbo-260628:
+    service_tier:
+      values: [fast, auto, default]
+
+  # thinking 全集：enabled / disabled / auto。GLM 这两个模型的默认值与多数模型的 enabled 不同。
+  glm-5-3-flash-260828:
+    thinking:
+      values: [enabled, disabled, auto]
+      default: auto
+
+  glm-5-4-261123:
+    thinking:
+      values: [enabled, disabled, auto]
+      default: auto
+
+  deepseek-v4-pro-ga-260813:
+    reasoning_effort:
+      values: [none, low, high, max, minimal]
+      default: high
+
+  kimi-k3-1-pro-261024:
+    reasoning_effort:
+      values: [none, low, high, max]
+      default: max
+    thinking: unsupported  # 始终思考，不使用 thinking 参数
+
+  # service_tier 是 Gemini 顶层字段（在 generationConfig 之外），
+  # 取值 flex / standard / priority。
+  gemini-2.5-flash:
+    service_tier:
+      values: [flex, standard, priority]
 
 # 全局请求参数，对所有模型生效。
 request:
