@@ -66,8 +66,10 @@ func New(apiKey, modelName, baseURL string, timeout time.Duration) *OpenAI {
 
 // chatMessage 是 OpenAI messages 数组中的单条消息
 type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role        string              `json:"role"`
+	Content     string              `json:"content"`
+	ToolsCalls  []provider.ToolCall `json:"tools_calls,omitempty"`
+	ToolCallsID string              `json:"tool_calls_id,omitempty"`
 }
 
 // chatRequest 是 /chat/completions 的请求体。
@@ -86,7 +88,8 @@ type chatRequest struct {
 	// 序列化时由 MarshalJSON 平铺到 body 顶层。
 	Params map[string]string `json:"-"`
 	// TopP 是核采样参数；OpenAI 协议无 top_k，故此处不加 TopK。
-	TopP float64 `json:"top_p,omitempty"`
+	TopP  float64         `json:"top_p,omitempty"`
+	Tools []provider.Tool `json:"tool,omitempty"`
 }
 
 // MarshalJSON吧Params 平铺到请求体顶层，与股东字段合并，
@@ -281,6 +284,7 @@ func (o *OpenAI) buildRequest(req *provider.Request, stream bool) (*chatRequest,
 		Temperature: req.Temperature,
 		TopP:        req.TopP,
 		Params:      req.Params,
+		Tools:       req.Tools,
 	}
 	// 流式时必须显式请求用量，否则末尾不带 usage，无法统计 token。
 	if stream {
@@ -296,17 +300,37 @@ func (o *OpenAI) buildRequest(req *provider.Request, stream bool) (*chatRequest,
 	}
 	// provider.RoleAssistant 映射为 OpenAI 的 assistant，其余按 user 处理。
 	for _, m := range req.Messages {
-		role := "user"
-		if m.Role == provider.RoleAssistant {
-			role = "assistant"
-		}
-		body.Messages = append(body.Messages, chatMessage{Role: role, Content: m.Content})
+		//role := "user"
+		//if m.Role == provider.RoleAssistant {
+		//	role = "assistant"
+		//}
+		//body.Messages = append(body.Messages, chatMessage{Role: role, Content: m.Content})
+		body.Messages = append(body.Messages, chatMessage{
+			Role:        mapRole(m.Role),
+			Content:     m.Content,
+			ToolsCalls:  m.ToolCalls,
+			ToolCallsID: m.ToolCallID,
+		})
 	}
 	// 空消息会构造非法请求，提前拦截。
 	if len(body.Messages) == 0 {
 		return nil, fmt.Errorf("openai: empty messages")
 	}
 	return body, nil
+}
+
+// mapRole 吧共享层Role映射为 openAI协议角色
+func mapRole(r provider.Role) string {
+	switch r {
+	case provider.RoleSystem:
+		return "system"
+	case provider.RoleAssistant:
+		return "assistant"
+	case provider.RoleTool:
+		return "tool"
+	default:
+		return "user"
+	}
 }
 
 // openaiStream 实现 provider.Stream，从 SSE 事件流中逐段取文本。

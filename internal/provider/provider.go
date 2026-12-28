@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"unicode/utf8"
 )
 
@@ -21,7 +22,30 @@ const (
 type Message struct {
 	Role    Role   `json:"role"`
 	Content string `json:"content"`
+	// ToolCalls 仅 assistant 消息需要：第二轮请求时，要把模型上一轮发起的
+	// 工具调用原样带回，供上游把 assistant 与后续 tool 结果关联起来。
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	// ToolCallID 仅 tool 消息需要：工具执行结果回填时，用它对应到
+	// 上游生成的那次 ToolCall.ID。
+	ToolCallID string `json:"tool_call_id,omitempty"`
 }
+
+// Tool 是可供模型调用的工具声明，Provider 只负责把它翻译成
+// 自家协议（OpenAI 的 tool 数组 / Gemini 的 functionDeclarations），
+// 不感知工具如何执行——执行由 Tool Registry 层负责（§Provider/Tool 解耦）。
+type Tool struct {
+	Type     string       `json:"type"` // 目前固定为 "function"
+	Function ToolFunction `json:"function"`
+}
+
+// ToolFunction 是工具的函数描述。Parameters 是 JSON Schema（原样透传），
+// 供上游做参数校验，也供 Tool Registry 在本地做参数校验。
+type ToolFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
 type Request struct {
 	Messages          []Message
 	MaxTokens         int
@@ -29,6 +53,8 @@ type Request struct {
 	TopP              float64 // 核采样，0 表示未设置（配合 omitempty 省略）
 	TopK              int     // 仅 Gemini，OpenAI 忽略
 	SystemInstruction string
+	// Tools 是本次请求要声明的可用工具。空表示纯文本对话，不启用 function call。
+	Tools []Tool
 	// Params 是 Provider 级参数（如 reasoning_effort / thinking / service_tier），
 	// 由各 Provider 认识并映射到自家 API body；不认识的键报错或忽略。
 	Params map[string]string
