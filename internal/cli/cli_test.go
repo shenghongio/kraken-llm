@@ -50,11 +50,11 @@ models:
     provider: gemini
 `
 
-// TestRunNoArgs 验证无参数时打印用法并以用法错误码退出。
+// TestRunNoArgs 验证无参数时显示帮助并以成功码退出。
 func TestRunNoArgs(t *testing.T) {
 	code, out := runApp(t)
-	if code != exitUsage {
-		t.Fatalf("expected usage exit code, got %d", code)
+	if code != exitOK {
+		t.Fatalf("expected ok exit code, got %d", code)
 	}
 	if !strings.Contains(out, "Usage:") {
 		t.Fatalf("expected usage text, got %q", out)
@@ -120,15 +120,15 @@ func TestAskUnknownModel(t *testing.T) {
 }
 
 // TestErrorPrefixNoGlue 验证程序名前缀与子命令之间不粘连。
-// 早期前缀为 "kraken llm"，与 "ask: ..." 拼接后输出 "kraken llmask:"，
+// 早期前缀为 "krai llm"，与 "ask: ..." 拼接后输出 "krai llmask:"，
 // 两个词粘成一个不存在的单词。
 func TestErrorPrefixNoGlue(t *testing.T) {
 	code, out := runApp(t, "foo")
 	if code != exitUsage {
 		t.Fatalf("expected usage exit code, got %d", code)
 	}
-	if !strings.HasPrefix(out, "kraken: ") {
-		t.Errorf("expected prefix %q, got %q", "kraken: ", out)
+	if !strings.HasPrefix(out, "krai: ") {
+		t.Errorf("expected prefix %q, got %q", "krai: ", out)
 	}
 	if strings.Contains(out, "llmask") {
 		t.Errorf("program name glued with subcommand: %q", out)
@@ -401,8 +401,8 @@ func TestVersionCommand(t *testing.T) {
 		t.Fatalf("expected ok exit code %d, got %d", exitOK, code)
 	}
 	// 未用 -ldflags覆盖时，Version 默认 "dev"
-	if !strings.Contains(out, "kraken: dev") {
-		t.Fatalf("expected kraken version output, got %q", out)
+	if !strings.Contains(out, "krai: dev") {
+		t.Fatalf("expected krai version output, got %q", out)
 	}
 }
 
@@ -518,5 +518,67 @@ func TestValidateCapabilities(t *testing.T) {
 func TestValidateCapabilitiesNil(t *testing.T) {
 	if err := validateCapabilities(nil, &model.Model{Name: "m"}, true, true); err != nil {
 		t.Errorf("unexpected error for nil capabilities: %v", err)
+	}
+}
+
+// writeCLISkill 在 root 下创建 dirName 目录，写入 SKILL.md 与额外文件。
+func writeCLISkill(t *testing.T, root, dirName, content string, files map[string]string) {
+	t.Helper()
+	dir := filepath.Join(root, dirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for rel, data := range files {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestSkillInspectCommand 端到端验证 `skill inspect <name> --dir <path>` 输出结构化报告。
+func TestSkillInspectCommand(t *testing.T) {
+	root := t.TempDir()
+	writeCLISkill(t, root, "demo",
+		"---\nname: demo\ndescription: demo skill\n---\n\nSee [g](references/g.md).\n",
+		map[string]string{"references/g.md": "x"})
+
+	code, out := runApp(t, "skill", "inspect", "demo", "--dir", root)
+	if code != exitOK {
+		t.Fatalf("exit = %d, want %d; out = %q", code, exitOK, out)
+	}
+	for _, want := range []string{"name:", "demo", "directory:", "references/g.md", "validation: ok"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output 缺少 %q: %q", want, out)
+		}
+	}
+}
+
+// TestSkillLintCommand 端到端验证 `skill lint` 的通过/失败与退出码。
+func TestSkillLintCommand(t *testing.T) {
+	root := t.TempDir()
+
+	writeCLISkill(t, root, "good", "---\nname: good\ndescription: d\n---\n\nbody\n", nil)
+	code, out := runApp(t, "skill", "lint", "good", "--dir", root)
+	if code != exitOK {
+		t.Fatalf("good exit = %d, want %d; out = %q", code, exitOK, out)
+	}
+	if !strings.Contains(out, "ok: good") {
+		t.Errorf("output 缺少 ok: %q", out)
+	}
+
+	writeCLISkill(t, root, "bad", "---\nname: bad\ndescription: d\n---\n\nSee [x](missing.md).\n", nil)
+	code, out = runApp(t, "skill", "lint", "bad", "--dir", root)
+	if code != exitRuntime {
+		t.Fatalf("bad exit = %d, want %d; out = %q", code, exitRuntime, out)
+	}
+	if !strings.Contains(out, "reference-missing") {
+		t.Errorf("output 缺少 reference-missing: %q", out)
 	}
 }

@@ -1,6 +1,6 @@
 GO ?= go
 BIN_DIR := bin
-BIN := $(BIN_DIR)/kraken
+BIN := $(BIN_DIR)/krai
 PKG := ./...
 GOFMT ?= gofmt
 
@@ -14,7 +14,7 @@ RST  := $(shell printf '\033[0m')
 
 .PHONY: all build build-verbose armlinux armlinux32 test vet fmt fmt-check lint check run clean help
 
-# 输出文件：宿主构建为 bin/kraken，交叉编译自动带上目标平台后缀。
+# 输出文件：宿主构建为 bin/krai，交叉编译自动带上目标平台后缀。
 target_name = $(BIN)$(if $(GOOS),-$(GOOS),)$(if $(GOARCH),-$(GOARCH),)
 
 # 构建标志拆成三个变量。
@@ -123,7 +123,7 @@ lint: fmt-check vet
 # 提交前基线：格式 → 静态检查 → 测试。
 # 任一步失败即中止（make 的默认行为），并打印醒目的中断提示。
 check:
-	@echo "$(BOLD)================ kraken check ================$(RST)"
+	@echo "$(BOLD)================ krai check ================$(RST)"
 	@$(MAKE) --no-print-directory lint
 	@$(MAKE) --no-print-directory test
 	@echo "$(BOLD)================ all green =================$(RST)"
@@ -133,12 +133,12 @@ run:
 
 clean:
 	@rm -rf $(BIN_DIR) coverage.txt coverage.html
-	@rm -f kraken kraken-linux-arm64 kraken-linux-arm kraken-linux-amd64
+	@rm -f krai krai-linux-arm64 krai-linux-arm krai-linux-amd64
 	@$(RM) -r dist 2>/dev/null || true
 	@echo "    cleaned"
 
 help:
-	@echo "$(BOLD)kraken 常用目标$(RST)"
+	@echo "$(BOLD)krai 常用目标$(RST)"
 	@echo "  $(GRN)build$(RST)          编译本机，产物在 bin/；打印完整构建链路"
 	@echo "  $(GRN)build-verbose$(RST)  等同 build（兼容旧名）"
 	@echo "  $(GRN)armlinux$(RST)       交叉编译 Linux ARM64（aarch64）"

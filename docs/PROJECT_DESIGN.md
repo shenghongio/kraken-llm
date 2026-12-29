@@ -146,7 +146,7 @@ CLI 是面向人的交互入口，适合本地开发、排障、文章写作和�
                   Developer / User
                          |
                          v
-                   kraken CLI
+                   krai CLI
                          |
                          v
 +----------------------------------------------------+
@@ -356,13 +356,13 @@ CLI 环境变量。
 ### 4.3 CLI 命令
 
 ``` bash
-kraken models
-kraken models list
-kraken models show doubao-lite
-kraken models search gemini
+krai models
+krai models list
+krai models show doubao-lite
+krai models search gemini
 
-kraken ask -m gemini-flash "分析这个错误"
-kraken chat -m gemini-flash
+krai ask -m gemini-flash "分析这个错误"
+krai chat -m gemini-flash
 ```
 
 模型列表展示别名、Provider 和真实模型 ID；`models show`
@@ -441,8 +441,8 @@ Official Model API
 提供交互式 Chat：
 
 ``` bash
-kraken chat
-kraken chat -m gemini-flash
+krai chat
+krai chat -m gemini-flash
 ```
 
 交互示意：
@@ -511,11 +511,11 @@ Skill 安装等同于执行 Skill。
 命令建议：
 
 ``` bash
-kraken skill list
-kraken skill install ./my-skill
-kraken skill install <git-url>
-kraken skill inspect <name>
-kraken skill remove <name>
+krai skill list
+krai skill install ./my-skill
+krai skill install <git-url>
+krai skill inspect <name>
+krai skill remove <name>
 ```
 
 ### 6.2 安装目录
@@ -676,9 +676,9 @@ HTTP API 不应默认监听公网并开放无认证访问。
 
   形态           入口                             典型用途
   -------------- -------------------------------- ------------------------
-  CLI            `kraken ask/chat/models/skill`   个人开发和排障
+  CLI            `krai ask/chat/models/skill`   个人开发和排障
   SDK Embedded   Go `Client` / `Engine`           Go 服务直接复用
-  HTTP Server    `kraken serve`                   多服务共享或跨语言调用
+  HTTP Server    `krai serve`                   多服务共享或跨语言调用
 
 三种形态共享 Core Engine、Model Registry 和 Provider 实现。
 
@@ -744,28 +744,78 @@ docs/
 
 ## 11. CLI 命令规划
 
+CLI 采用 `github.com/spf13/cobra` 组织命令树。短命令为日常入口，旧命令名通过
+Cobra 的 `Aliases` 保留兼容，帮助信息只展示短命令主名，不重复刷屏。
+
 ``` bash
-# 模型管理
-kraken models
-kraken models list
-kraken models show <alias>
-kraken models search <keyword>
+krai
+├── ask                          # 单次问答（--stream 流式）
+├── chat                         # 交互式多轮对话
+├── ls                           # 模型列表（别名：models）
+├── ver                          # 版本信息（别名：version）
+└── sk                           # Skill 管理（别名：skill）
+    ├── ls                       # 列出 Skill（别名：list）
+    ├── add                      # 安装 Skill（别名：install）
+    ├── show                     # 查看 Skill 详情（别名：inspect）
+    ├── lint                     # 静态校验 Skill
+    └── audit                    # 需求审计 Skill
+```
 
-# 单次调用
-kraken ask [-m <alias>] [prompt]
+### 11.1 旧命令兼容
 
-# 交互式 Chat
-kraken chat [-m <alias>]
-# Chat 内部命令：/help /exit /clear /model
+| 新命令 | 旧命令（兼容别名） |
+|---|---|
+| `krai ls` | `krai models` |
+| `krai ver` | `krai version` |
+| `krai sk` | `krai skill` |
+| `krai sk ls` | `krai skill list` |
+| `krai sk add` | `krai skill install` |
+| `krai sk show` | `krai skill inspect` |
+| `krai sk lint` | `krai skill lint` |
+| `krai sk audit` | `krai skill audit` |
 
-# Skill 管理
-kraken skill list
-kraken skill install <local-path-or-git-source>
-kraken skill inspect <name>
-kraken skill remove <name>
+`krai sk audit <name> <requirement-file>` 的位置参数顺序与用法不变，需求文件
+支持位置参数、`-f`、`--input` 三种等价形式。
 
-# HTTP 服务（后续）
-kraken serve
+### 11.2 全局参数
+
+``` bash
+-c, --config   path to config file（默认 config.yaml）
+-m, --model    model name from config（默认 default_model）
+-v, --verbose  print request observability to Stderr
+```
+
+通过根命令 `PersistentFlags` 管理，对所有子命令生效。子命令只声明自己的
+专属参数（如 `--dir`、`--stream`、`--session`、`--format`、`--output`）。
+
+### 11.3 退出码映射
+
+Cobra 默认把任何错误统一映射为退出码 1，无法满足语义化退出码需求。CLI 定义
+统一的 `exitError{code int}` 类型：命令回调 `RunE` 返回它时，由根执行包装层
+提取退出码；Cobra 自身的参数解析错误（未知命令、未知 flag、参数个数错误）
+统一映射为退出码 2（用法错误）。
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 成功（audit 中表示无阻塞问题） |
+| 1 | 运行失败；audit 中表示存在 missing/conflict |
+| 2 | 用法或配置错误 |
+| 3 | audit 执行失败（模型调用失败、解析失败、审计执行失败） |
+
+### 11.4 分层约束
+
+Cobra 命令回调只负责：读取 flag → 校验参数 → 调用 `Application` 业务层 →
+把返回的退出码包装成 `exitError`。不把 Provider / Config / Skill / Audit 的
+业务逻辑写进命令回调，保持 CLI 与业务层分离。
+
+### 11.5 未来规划（尚未实现）
+
+``` bash
+krai models list
+krai models show <alias>
+krai models search <keyword>
+krai skill remove <name>
+krai serve
 ```
 
 命令按阶段逐步实现。未实现的命令不要先放置空壳。

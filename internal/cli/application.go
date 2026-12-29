@@ -45,9 +45,9 @@ func NewApplication() *Application {
 }
 
 // errorf 统一错误输出格式，与 App.errorf 一致（程序名前缀 + 换行）。
-// 调用方自带子命令与错误类别前缀，这里只补 "kraken: "。
+// 调用方自带子命令与错误类别前缀，这里只补 "krai: "。
 func (ap *Application) errorf(format string, args ...any) {
-	fmt.Fprintf(ap.Stderr, "kraken: "+format+"\n", args...)
+	fmt.Fprintf(ap.Stderr, "krai: "+format+"\n", args...)
 }
 
 // logf 输出诊断日志到 stderr，仅在 verbose 模式生效。
@@ -56,7 +56,7 @@ func (ap *Application) logf(format string, args ...any) {
 	if !ap.verbose {
 		return
 	}
-	fmt.Fprintf(ap.Stderr, "kraken: "+format+"\n", args...)
+	fmt.Fprintf(ap.Stderr, "krai: "+format+"\n", args...)
 }
 
 // prepareSession 完成会话准备的公共部分：加载配置 → 加载能力 → 解析模型 →
@@ -176,7 +176,7 @@ func (ap *Application) Run(ctx context.Context, s *session, stream bool) int {
 		// 上下文被取消时给出简短提示，不再重复打印 err 里的 "context canceled"。
 		if ctx.Err() != nil {
 			ap.errorf("ask: canceled")
-			s.rec.finish(statusCancelled, time.Now()).printIfVerbose(ap.Stderr)
+			s.rec.finish(statusCanceled, time.Now()).printIfVerbose(ap.Stderr)
 			return exitRuntime
 		}
 		ap.errorf("ask: provider: %v", err)
@@ -206,6 +206,9 @@ func (ap *Application) Run(ctx context.Context, s *session, stream bool) int {
 // 出错时返回已累积的文本+error: io.EOF 视为正常结束，不作为 error 返回
 func (ap *Application) streamRecv(stream provider.Stream, rec *requestRecord) (text, finishReason string, usage *provider.Usage, err error) {
 	var b strings.Builder
+	// 着色只影响 stdout 显示；b 仍累积纯文本用于回填历史，不含 ANSI。
+	renderer := newMarkdownRenderer(ap.Stdout)
+	defer renderer.Close()
 	for {
 		recv, err := stream.Recv()
 		// io.EOF表示上游已发完，不再视为错误
@@ -217,7 +220,7 @@ func (ap *Application) streamRecv(stream provider.Stream, rec *requestRecord) (t
 		}
 		// 增量文本直接写出,不再额外增加换行，否则文字会被拆分成多行
 		if recv.Text != "" {
-			fmt.Fprint(ap.Stdout, recv.Text)
+			renderer.Write([]byte(recv.Text))
 			b.WriteString(recv.Text)
 			// 首段非空为本到达时记录TTFT,markFirstText 内部保证只记录一次即可
 			rec.markFirstText(time.Now())
@@ -239,7 +242,7 @@ func (ap *Application) runStream(ctx context.Context, sp provider.StreamingProvi
 	if err != nil {
 		if ctx.Err() != nil {
 			ap.errorf("ask: canceled")
-			rec.finish(statusCancelled, time.Now()).printIfVerbose(ap.Stderr)
+			rec.finish(statusCanceled, time.Now()).printIfVerbose(ap.Stderr)
 			return exitRuntime
 		}
 		ap.errorf("ask: provider: %v", err)
@@ -262,7 +265,7 @@ func (ap *Application) runStream(ctx context.Context, sp provider.StreamingProvi
 			// 正文可能停在半句，补一个换行避免后续提示粘在尾部
 			fmt.Fprintln(ap.Stdout)
 			ap.errorf("ask: canceled")
-			rec.finish(statusCancelled, time.Now()).printIfVerbose(ap.Stderr)
+			rec.finish(statusCanceled, time.Now()).printIfVerbose(ap.Stderr)
 			return exitRuntime
 		}
 		ap.errorf("ask: provider: %v", err)
@@ -285,6 +288,7 @@ func (ap *Application) runStream(ctx context.Context, sp provider.StreamingProvi
 			TotalTokens:  usage.TotalTokens,
 		}
 	}
+	rec.FinishReason = finishReason
 	rec.finish(statusOK, time.Now()).printIfVerbose(ap.Stderr)
 	return exitOK
 }
@@ -336,7 +340,7 @@ func (ap *Application) ChatTurn(ctx context.Context, s *session, userText string
 		if ctx.Err() != nil {
 			fmt.Fprintln(ap.Stdout)
 			ap.errorf("chat: canceled")
-			rec.finish(statusCancelled, time.Now()).printIfVerbose(ap.Stderr)
+			rec.finish(statusCanceled, time.Now()).printIfVerbose(ap.Stderr)
 			return text, err
 		}
 		ap.errorf("chat: provider: %v", err)
@@ -356,6 +360,7 @@ func (ap *Application) ChatTurn(ctx context.Context, s *session, userText string
 			TotalTokens:  usage.TotalTokens,
 		}
 	}
+	rec.FinishReason = finishReason
 	rec.finish(statusOK, time.Now()).printIfVerbose(ap.Stderr)
 
 	// 追加 assistant 全文进历史，下一轮自动带上完整上下文。

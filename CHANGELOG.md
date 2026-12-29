@@ -9,6 +9,13 @@
 
 ### 新增
 
+- Skill 管理与审计：`internal/skill` 提供本地/Git 安装、inspect、lint 与
+  load 安全读取（不跟随符号链接、不执行脚本、路径限制在 skill 目录内）；
+  `internal/audit` 提供需求审计，复用 `provider.Provider` 抽象、不绑定具体厂商，
+  模型产出经 Go 侧结构与语义校验（summary 计数重算、证据文件必须真实存在、
+  status/gap_type 限制在合法枚举内）
+- `krai sk` 命令组：`sk ls` / `sk show` / `sk add` / `sk lint` / `sk audit`
+  （`skill`、`list`、`inspect`、`install` 为兼容别名）
 - 模型级数值采样参数 `top_p` / `top_k`：与 `temperature` 同层处理，
   走独立结构体字段（config → model → provider → cli → 各 Provider 透传）。
   `top_p` 跨厂商通用；`top_k` 仅 Gemini 生效（OpenAI 协议无此字段，忽略）
@@ -18,6 +25,16 @@
   `generationConfig`，服务档位在顶层），后期新增枚举参数只需加一条 case
 - 能力注册表新增参数常量 `top_p` / `top_k` / `service_tier`，
   请求发送前对 `top_p` / `top_k` 做三态拦截，`service_tier` 走取值校验
+
+### 变更
+
+- CLI 从手写参数解析迁移到 `spf13/cobra`，短命令作为主要入口：
+  `ls`（models）、`ver`（version）、`sk`（skill），原命令名保留为兼容别名
+- 二进制产物名由 `kraken` 改为 `krai`（Makefile、根命令 Use、错误输出前缀、
+  版本输出同步更新）
+- 退出码统一为四类：0 无阻塞问题 / 1 审计阻塞发现（missing、conflict）/
+  2 用法与配置错误 / 3 模型调用与执行失败；统一由 main.go 处理，
+  业务命令不再直接调用 os.Exit
 
 ### 修复
 
@@ -57,7 +74,7 @@ Model Registry：V0.4 主题是把「模型别名 / API Model ID / 精确版本�
 
 ### 新增
 
-- `kraken version` 子命令，输出构建版本号（默认 `dev`，可 `-ldflags` 覆盖）
+- `krai version` 子命令，输出构建版本号（默认 `dev`，可 `-ldflags` 覆盖）
 - `-v` 从「只显示 token 用量」扩展为完整观测行，写入 stderr：
   `provider` / `model` / `ts` / `ttft` / `elapsed` / `status` /
   `input` / `output` / `total`
@@ -94,7 +111,7 @@ Model Registry：V0.4 主题是把「模型别名 / API Model ID / 精确版本�
 - OpenAI 兼容端点流式：请求带 `stream: true`，
   并通过 `stream_options.include_usage` 取回 token 用量；
   同时覆盖 OpenAI 官方与火山方舟（Ark）
-- `kraken ask --stream`：边收边打印，流结束后补换行，
+- `krai ask --stream`：边收边打印，流结束后补换行，
   用量与诊断信息仍写入 stderr
 - `Response` 新增 `FinishReason`：非 `stop`/`STOP` 时在 stderr 提示可能被截断
 
@@ -128,8 +145,8 @@ Model Registry：V0.4 主题是把「模型别名 / API Model ID / 精确版本�
 - Provider 抽象接口，区分共享请求/响应结构与 provider 私有结构
 - OpenAI provider，同时兼容 OpenAI 官方与火山方舟（Ark）的
   OpenAI 兼容端点
-- `kraken ask`：一次性问答，支持指定模型与系统提示词
-- `kraken models`：列出配置中的模型并标记默认模型
+- `krai ask`：一次性问答，支持指定模型与系统提示词
+- `krai ls`：列出配置中的模型并标记默认模型
 - `--verbose` 输出 token 用量到 stderr
 - 配置文件加载与启动期校验：默认模型存在性、模型名唯一性、
   provider 引用有效性

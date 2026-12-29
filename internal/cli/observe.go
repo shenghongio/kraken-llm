@@ -8,9 +8,9 @@ import (
 
 // 请求的三种状态
 const (
-	statusOK        = "ok"
-	statusError     = "error"
-	statusCancelled = "cancelled"
+	statusOK       = "ok"
+	statusError    = "error"
+	statusCanceled = "canceled"
 )
 
 // requestRecord 是一次请求的单轮观测数据，纯数据，不含行为.
@@ -25,7 +25,10 @@ type requestRecord struct {
 	HasTTFT bool
 	TTFT    time.Duration
 	Status  string
-	Usage   *UsageView
+	// FinishReason 是上游返回的结束原因原文（如 STOP/MAX_TOKENS），
+	// 空值表示上游未提供；非空时随观测行输出，便于定位截断来源。
+	FinishReason string
+	Usage        *UsageView
 	// Verbose 决定结束时是否输出统计行，由 CLI 在创建记录时注入一次，
 	// 后续（含 V0.5 chat 每轮）不再重复传递。
 	Verbose bool
@@ -66,11 +69,16 @@ func (r *requestRecord) printIfVerbose(w io.Writer) {
 // 约定： 只写stderr,整行一条，字段顺序固定，便于后续复用
 // 非流式不输出 ttft字段，而不是输出ttft=0
 func writeRecord(w io.Writer, r *requestRecord) {
+	// [obs] 前缀把观测行与正文/提示符明显区分，缓解 stdout/stderr 异步合并时的视觉混乱。
+	fmt.Fprint(w, "[obs] ")
 	fmt.Fprintf(w, "provider=%s model=%s ts=%s", r.Provider, r.Model, r.Start.Format(time.RFC3339))
 	if r.HasTTFT {
 		fmt.Fprintf(w, " ttft=%s", r.TTFT)
 	}
 	fmt.Fprintf(w, " elapsed=%s status=%s", r.Elapsed, r.Status)
+	if r.FinishReason != "" {
+		fmt.Fprintf(w, " finish=%s", r.FinishReason)
+	}
 	if r.Usage != nil {
 		fmt.Fprintf(w, " input=%d output=%d total=%d", r.Usage.InputTokens, r.Usage.OutputTokens, r.Usage.TotalTokens)
 	}

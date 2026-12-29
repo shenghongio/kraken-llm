@@ -1,18 +1,21 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"github.com/chzyer/readline"
+	"github.com/spf13/cobra"
 
 	"github.com/shenghongio/kraken-llm/internal/provider"
 )
@@ -40,27 +43,25 @@ const chatHelpText = `聊天命令：
   /session delete <id> 删除指定会话
 `
 
+// newChatCmd 构建 chat 命令：交互式多轮对话。
+func (a *App) newChatCmd(configPath, modelName *string, verbose *bool) *cobra.Command {
+	var sessionID string
+	cmd := &cobra.Command{
+		Use:   "chat",
+		Short: "interactive multi-turn chat",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runChat(*configPath, *modelName, sessionID, *verbose)
+		},
+	}
+	cmd.Flags().StringVar(&sessionID, "session", "", "resume an existing session by id")
+	return cmd
+}
+
 // runChat 执行交互式多轮对话：REPL 循环读取用户输入，逐轮调用 ChatTurn。
 // 支持 /help /exit /clear /model /session 命令，每轮后把会话持久化到 ~/.kraken/sessions/<id>.json。
 // Ctrl+C（SIGINT）取消当前请求并安全退出；Ctrl+D（EOF）正常退出。
-func (a *App) runChat(args []string) int {
-	fs := flag.NewFlagSet("chat", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
-	configPath := fs.String("config", defaultConfigPath, "path to config file (default: config.yaml)")
-	modelName := fs.String("m", "", "model name from config")
-	verbose := fs.Bool("v", false, "print request observability to Stderr")
-	sessionID := fs.String("session", "", "resume an existing session by id")
-
-	// 同时注册长选项和短选项，两处默认值必须一致：
-	// flag.StringVar 会把默认值写回变量，默认值为空时会覆盖上面的默认路径。
-	fs.StringVar(configPath, "c", defaultConfigPath, "shorthand for -config")
-	fs.StringVar(modelName, "model", "", "shorthand for -m")
-
-	if err := fs.Parse(args); err != nil {
-		// flag 已经自己打印了错误与用法，这里不再重复。
-		return exitUsage
-	}
-
+func (a *App) runChat(cfgPath, modelName, sessionID string, verbose bool) error {
 	app := &Application{
 		Stdout: a.Stdout,
 		Stderr: a.Stderr,
@@ -68,17 +69,17 @@ func (a *App) runChat(args []string) int {
 
 	// 加载或新建会话快照。
 	store := newSessionStore()
-	sess, err := store.loadOrCreate(*sessionID, *modelName)
+	sess, err := store.loadOrCreate(sessionID, modelName)
 	if err != nil {
 		a.errorf("chat: %v", err)
-		return exitUsage
+		return &ExitError{Code: exitUsage}
 	}
 
 	// 准备 Application 会话（空历史），再把快照里的历史回填。
-	s, err := app.PrepareChat(*configPath, sess.Model, "", *verbose)
+	s, err := app.PrepareChat(cfgPath, sess.Model, "", verbose)
 	if err != nil {
 		a.errorf("chat: %v", err)
-		return exitUsage
+		return &ExitError{Code: exitUsage}
 	}
 	// 新建会话未传 -m 时 Model 为空，实际回落了 default_model。
 	// 回填真实模型名，保证快照 model 字段非空，resume 时不随 default_model 变化漂移。
@@ -87,31 +88,86 @@ func (a *App) runChat(args []string) int {
 	}
 	s.request.Messages = append(s.request.Messages, sess.Messages...)
 
-	// SIGINT/SIGTERM 转成 context 取消：取消当前请求，循环里据此安全退出。
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	// 用信号通道替代 NotifyContext：每次请求独立 ctx，
+	// 请求中 Ctrl+C 只取消当前请求、留在会话，而非退出整个 chat。
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
-	scanner := bufio.NewScanner(os.Stdin)
+	// 用 readline 替代逐行 Scanner：↑/↓ 历史、行编辑、多行粘贴、特殊字符输入。
+	// 关键：readline 的 Stdout 指向 a.Stderr，让提示符与输入回显走 stderr，
+	// 正文仍走 stdout，保持「stdout 纯净可管道」约定不变。
+	rl, err := readline.NewEx(&readline.Config{
+		Prompt:          "> ",
+		Stdin:           os.Stdin,
+		Stdout:          a.Stderr,
+		Stderr:          a.Stderr,
+		InterruptPrompt: "^C",
+		EOFPrompt:       "",
+		HistoryLimit:    1000,
+	})
+	if err != nil {
+		a.errorf("chat: %v", err)
+		return &ExitError{Code: exitUsage}
+	}
+	defer rl.Close()
+
+inputLoop:
 	for {
-		fmt.Fprint(a.Stderr, "> ")
-		if !scanner.Scan() {
-			// EOF（Ctrl+D），补换行后正常退出。
+		line, err := rl.Readline()
+		if err == readline.ErrInterrupt {
+			// 等待输入时按 Ctrl+C：清空当前行、重新提示，不退出。
+			continue
+		}
+		if err == io.EOF {
+			// Ctrl+D：正常退出。
 			fmt.Fprintln(a.Stdout)
 			break
 		}
-		line := strings.TrimSpace(scanner.Text())
+		if err != nil {
+			break
+		}
+		line = strings.TrimSpace(line)
 		if line == "" {
-			// 空行后补一个换行，避免粘贴内容带空行时下一轮提示符粘连成 "> >"。
-			fmt.Fprintln(a.Stderr)
 			continue
 		}
+
+		// 多行聚合：粘贴多行代码时 Readline 每次只返回一行，
+		// 若括号未闭合则继续读后续行，拼成一次完整输入。
+		var buf strings.Builder
+		buf.WriteString(line)
+		interrupted := false
+		for needsMoreLine(buf.String()) {
+			rl.SetPrompt("... ")
+			next, rerr := rl.Readline()
+			rl.SetPrompt("> ")
+			if rerr == readline.ErrInterrupt {
+				// 续行中 Ctrl+C：放弃本次输入，回到主提示符。
+				interrupted = true
+				break
+			}
+			if rerr != nil {
+				// 含 io.EOF：续行中读取出错，视为输入结束，正常退出。
+				if rerr == io.EOF {
+					fmt.Fprintln(a.Stdout)
+				}
+				break inputLoop
+			}
+			buf.WriteString("\n")
+			buf.WriteString(strings.TrimSpace(next))
+		}
+		if interrupted {
+			continue
+		}
+		line = buf.String()
+
 		// 裸 exit/quit 与 /exit /quit 等价，降低退出门槛、更符合直觉。
 		if line == "exit" || line == "quit" {
 			break
 		}
 		// 以 / 开头的输入按命令处理，其余视为对话内容。
 		if strings.HasPrefix(line, "/") {
-			newS, newSess, quit := a.handleChatCommand(app, s, sess, store, line, *configPath, *verbose)
+			newS, newSess, quit := a.handleChatCommand(app, s, sess, store, line, cfgPath, verbose)
 			if newS != nil {
 				s = newS
 			}
@@ -128,10 +184,36 @@ func (a *App) runChat(args []string) int {
 			continue
 		}
 
-		_, err := app.ChatTurn(ctx, s, line)
+		// 每次请求独立 ctx：请求中 Ctrl+C 只取消本次请求，会话保留。
+		// 请求前清空可能残留的中断信号，避免污染本次请求。
+		select {
+		case <-sigCh:
+		default:
+		}
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case <-sigCh:
+				cancel()
+			case <-reqCtx.Done():
+			}
+		}()
+
+		_, err = app.ChatTurn(reqCtx, s, line)
+
+		// cancel 之前判断请求期间的取消状态，之后 cancel 并回收监听 goroutine。
+		interrupted = reqCtx.Err() != nil
+		cancel()
+		wg.Wait()
+
 		if err != nil {
-			if ctx.Err() != nil {
-				break // 用户中断，退出循环
+			if interrupted {
+				// 用户中断：取消本次请求，留在会话继续。
+				continue
 			}
 			// 请求失败但进程继续，允许用户重试。
 			continue
@@ -146,7 +228,31 @@ func (a *App) runChat(args []string) int {
 	}
 	// 退出前打印会话 ID，方便下次用 --session 恢复。
 	fmt.Fprintf(a.Stderr, "会话 id: %s（下次可用 --session %s 恢复）\n", sess.ID, sess.ID)
-	return exitOK
+	return nil
+}
+
+// needsMoreLine 判断累计输入是否还有未闭合的括号，用于把粘贴的多行代码
+// 聚合成一次完整输入。只统计 (){}[] 的配对、忽略引号，避免中文/英文
+// 不配对引号（如单个 " 引出代码）误触发续行。
+func needsMoreLine(s string) bool {
+	var round, curly, square int
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			round++
+		case ')':
+			round--
+		case '{':
+			curly++
+		case '}':
+			curly--
+		case '[':
+			square++
+		case ']':
+			square--
+		}
+	}
+	return round > 0 || curly > 0 || square > 0
 }
 
 // handleChatCommand 处理 /help /exit /clear /model /session 命令。

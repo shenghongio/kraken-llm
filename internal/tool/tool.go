@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	
+
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/shenghongio/kraken-llm/internal/provider"
 )
@@ -66,6 +66,9 @@ func (r *Registry) Register(fn provider.ToolFunction, executor Executor) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if _, exists := r.tools[fn.Name]; exists {
+		return fmt.Errorf("tool: register %s: already registered", fn.Name)
+	}
 	r.tools[fn.Name] = entry{fn: fn, executor: executor, schema: sch}
 	r.order = append(r.order, fn.Name)
 	return nil

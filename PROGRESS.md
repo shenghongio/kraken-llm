@@ -1,6 +1,6 @@
 # Kraken LLM 开发进度与决策记录
 
-> 更新于 2026-12-24，分支 `dev/v0.4`，V0.5 前置地基（Role 扩展 + ToolCalls + Application 层）已完成。
+> 更新于 2026-12-29，分支 `dev/v0.5`。CLI 已迁移至 cobra（短命令 `ls` / `ver` / `sk`），二进制产物名改为 `krai`；Skill 管理（install / show / lint / audit）与 V0.5 交互式对话已落地。
 > 本文档记录各阶段已完成内容、过程中遗漏或踩到的问题、以及待决策事项。
 
 ---
@@ -9,13 +9,13 @@
 
 | 项 | 状态 |
 |---|---|
-| 分支 | `dev/v0.4`（V0.5 前置地基已提交） |
-| 工作区 | 干净（V0.5 前置地基已随 `c01fef0` 提交） |
+| 分支 | `dev/v0.5` |
+| 工作区 | 含未提交改动（audit 包、skill 包、CLI cobra 改造、二进制改名 krai） |
 | 格式 / 静态检查 | `make check`（fmt-check → vet → test）全绿 |
-| 测试 | 7 个包全部通过，共 99 个测试函数 |
-| 依赖 | 仅 `gopkg.in/yaml.v3`（最小依赖） |
+| 测试 | 8 个包全部通过，共 184 个测试函数 |
+| 依赖 | `cobra`、`readline`、`jsonschema/v6`、`yaml.v3`（+ 传递依赖） |
 | 工具链 | mise 固定 Go 1.27.1（`mise.toml`） |
-| 生产代码规模 | 约 1948 行（11 个文件，含 cmd 入口） |
+| 生产代码规模 | 约 4632 行（不含测试） |
 
 ### 提交历史
 
@@ -38,7 +38,9 @@
 
 | 包 | 测试数 | 说明 |
 |---|---|---|
-| `internal/cli` | 24 | 子命令、退出码、stdout/stderr 分流、流式输出、观测行、截断提示、version、能力校验 |
+| `internal/cli` | 42 | 子命令、退出码、stdout/stderr 分流、流式输出、观测行、截断提示、version、能力校验、skill audit CLI |
+| `internal/audit` | 26 | Mock LLM、JSON 结构校验、审计结果校验 |
+| `internal/skill` | 41 | 安装、inspect、路径安全、Git 来源、load 安全读取 |
 | `internal/config` | 19 | 加载、校验、密钥解析、敏感字段、Model Registry 字段 |
 | `internal/model` | 9 | 模型解析、别名/API Model ID 分离、能力三态、参数取值校验 |
 | `internal/provider` | 2 | 共享工具（截断） |
@@ -136,7 +138,7 @@
 
 | 修复 | 说明 |
 |---|---|
-| `kraken llmask` | 前缀 `"kraken llm"` 与 `"ask: ..."` 拼接丢空格，改为 `"kraken: "` |
+| `krai llmask` | 前缀 `"krai llm"` 与 `"ask: ..."` 拼接丢空格，改为 `"krai: "` |
 | `canceled context canceled` | 取消提示只写一次原因 |
 | Ctrl+C 提示粘连正文 | 中断分支补 `Fprintln(Stdout)` |
 | 流式 `-v` 打出字面量 `\n` | `"\\n"` → `"\n"` |
@@ -158,7 +160,7 @@
 | 观测行输出 | `-v` 写 stderr：`provider` / `model` / `ts` / `ttft` / `elapsed` / `status` / `input` / `output` / `total` |
 | TTFT | 仅流式输出，独立布尔 `HasTTFT` 标记首段非空文本，非流式不输出该字段 |
 | 三态状态 | `ok` / `error` / `cancelled` 字符串，不引入枚举（D2 保持开放） |
-| `version` 子命令 | 输出 `kraken: <version>`，默认 `dev`，可 `-ldflags` 覆盖 |
+| `version` 子命令 | 输出 `krai: <version>`，默认 `dev`，可 `-ldflags` 覆盖 |
 | 非流式截断提示 | `isTruncated` 统一判断流式与非流式结束原因 |
 | 构建产物管理 | 统一输出到 `bin/`，构建前自动清理同名旧产物，`bin/` 已排除出 git |
 | 工具链一致 | Makefile `fmt` / `fmt-check` 统一 gofmt，修复「检查与格式化范围不一致」 |
@@ -273,7 +275,7 @@ V0.5 主线 Step 2：交互式多轮对话落地。会话用 JSON 文件持久�
 
 | 能力 | 实现 |
 |---|---|
-| chat 子命令 | `kraken chat [flags]`，REPL 循环逐轮调用 `ChatTurn` |
+| chat 子命令 | `krai chat [flags]`，REPL 循环逐轮调用 `ChatTurn` |
 | 会话持久化 | `chatSession` JSON 快照存 `~/.kraken/sessions/<id>.json`，`--session <id>` 恢复 |
 | 交互命令 | `/help` `/exit` `/quit` `/clear` `/model [alias]` |
 | /model 列表 | 无参数时列出全部可用模型并标记当前项，切换时无需翻配置里的 name |
@@ -314,11 +316,11 @@ A 的最终范围（已锁定）：
 | TTFT 判定 | 流式循环中 `recv.Text != ""` 首次命中，用独立布尔 + 时间戳 |
 | Status | 三态字符串 `ok` / `error` / `cancelled`，本版不引入枚举（D2 仍开放） |
 | 实现拆分 | 抽成单轮 `recordRequest(...)` 函数，便于 V0.5 `chat` 每轮复用，避免计时逻辑重复 |
-| 明确不做 | JSONL、`~/.kraken/usage.jsonl` 落库、`kraken usage` 子命令、TTY 默认开（均按 AGENTS.md §6.3） |
+| 明确不做 | JSONL、`~/.kraken/usage.jsonl` 落库、`krai usage` 子命令、TTY 默认开（均按 AGENTS.md §6.3） |
 
 **连同 V0.3 一并处理的已声明缺口**（已决策：并入）：
 
-- `kraken version` 子命令（AGENTS.md §3/§15 与 README 已声明，代码缺失）。
+- `krai version` 子命令（AGENTS.md §3/§15 与 README 已声明，代码缺失）。
 - 非流式路径的 `FinishReason` 截断提示（流式已有，非流式目前直接输出正文、不检查）。
 
 **未选方案保留记录**
@@ -326,7 +328,7 @@ A 的最终范围（已锁定）：
 | 选项 | 内容 | 未被选原因 |
 |---|---|---|
 | B | A + `--trace` 单行 JSON 输出 | 当前无机器消费场景，且处在 §6.3 边界；A 的字段结构可直接复用于 B，属后续增量 |
-| C | B + `~/.kraken/usage.jsonl` 落库 + `kraken usage` 子命令 | 与 AGENTS.md §6.3 直接冲突，需独立版本评估 |
+| C | B + `~/.kraken/usage.jsonl` 落库 + `krai usage` 子命令 | 与 AGENTS.md §6.3 直接冲突，需独立版本评估 |
 
 **已形成的设计判断**
 
@@ -357,8 +359,8 @@ A 的最终范围（已锁定）：
 | 候选 | 内容 | 复杂度 |
 |---|---|---|
 | **可观测性** | D1 的追踪落地 | 中 |
-| 上下文文件 | `kraken ask -f main.go "解释这个函数"` | 低 |
-| 多轮会话 | `kraken chat` 交互模式 | 中 |
+| 上下文文件 | `krai ask -f main.go "解释这个函数"` | 低 |
+| 多轮会话 | `krai chat` 交互模式 | 中 |
 | MCP 工具调用 | 接入 MCP 协议 | 高 |
 | Agent 模式 | 多步规划与工具编排 | 高 |
 
@@ -412,7 +414,7 @@ V0.4 已落地 `-s`（system_instruction）与 `--stream`（stream）两个显�
 | 项 | 状态 |
 |---|---|
 | `config.yaml` 被 `.gitignore` 排除 | 未被跟踪 |
-| 编译产物 `/kraken` 被排除 | 未被跟踪 |
+| 编译产物 `/krai` 被排除 | 未被跟踪 |
 | 密钥仅经请求头传递（Gemini `x-goog-api-key`） | 有测试断言 |
 | 密钥不出现在 URL query | 有测试断言 |
 | 错误信息不打印密钥 | 无相关代码路径 |

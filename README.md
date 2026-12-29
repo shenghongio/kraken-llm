@@ -21,8 +21,8 @@ provider 包内部，对外只暴露一个统一的请求/响应结构，让上�
 已完成：
 
 - OpenAI、火山方舟（Ark）、Gemini provider
-- `kraken ask` 一次性问答，`--stream` 逐段输出
-- `kraken models` 列出配置中的模型
+- `krai ask` 一次性问答，`--stream` 逐段输出
+- `krai ls` 列出配置中的模型
 - 配置文件加载与校验
 - 环境变量优先的密钥管理
 - `-v` 请求观测行（provider/ttft/elapsed/status/tokens）
@@ -47,7 +47,7 @@ mise install
 make build
 ```
 
-产物为 `bin/` 目录下的 `kraken`。
+产物为 `bin/` 目录下的 `krai`。
 
 ## 配置
 
@@ -82,29 +82,76 @@ cp configs/config.example.yaml config.yaml
 
 ```bash
 # 使用配置中的默认模型
-kraken ask "用一句话解释什么是闭包"
+krai ask "用一句话解释什么是闭包"
 
 # 指定模型
-kraken ask -m doubao-seed-1-6-250615 "你好"
+krai ask -m doubao-seed-1-6-250615 "你好"
 
 # 添加系统提示词
-kraken ask -s "你是一个简洁的助手" "解释 TCP 三次握手"
+krai ask -s "你是一个简洁的助手" "解释 TCP 三次握手"
 
 # 查看观测记录（provider/ttft/elapsed/status/tokens，输出到 stderr，不污染 stdout）
-kraken ask -v "hello"
+krai ask -v "hello"
 
 # 流式输出，边收边打（Ctrl+C 可中断）
-kraken ask --stream "用三句话解释什么是 MCP"
+krai ask --stream "用三句话解释什么是 MCP"
 
 # 流式 + 观测记录
-kraken ask --stream -v "hello"
+krai ask --stream -v "hello"
 
 # 查看构建版本号
-kraken version
+krai ver            # 等价旧命令：krai version
 
 # 列出配置中的模型，* 标记默认模型
-kraken models
+krai ls             # 等价旧命令：krai models
 ```
+
+### Skill 管理
+
+Skill 是可复用的工作流与领域指引，默认安装到 `~/.kraken/skills/`。
+命令统一收敛到 `sk` 分组，旧命令 `skill` 系列仍兼容。
+
+```bash
+# 列出已安装的 Skill
+krai sk ls             # 等价旧命令：krai skill list
+
+# 查看某个 Skill 的详情与正文
+krai sk show <name>    # 等价旧命令：krai skill inspect <name>
+
+# 静态校验 Skill（结构、引用完整性）
+krai sk lint <name>    # 等价旧命令：krai skill lint <name>
+
+# 需求审计（只读，输出 markdown/json 报告）
+krai sk audit <name> <requirement-file>
+
+# 从本地目录安装
+krai sk add ./path/to/skill   # 等价旧命令：krai skill install
+
+# 从 Git 仓库安装（仓库根目录需含 SKILL.md）
+krai sk add https://github.com/org/repo.git
+
+# Git 仓库中 SKILL.md 位于子目录时，用 --subdir 指定
+krai sk add --subdir skills/k8s-troubleshooting https://github.com/org/repo.git
+
+# 安装到自定义目录（默认 ~/.kraken/skills）
+krai sk add --dir ./skills ./path/to/skill
+```
+
+安装目录结构：
+
+```text
+<skill-name>/
+  SKILL.md        # 必填入口：YAML frontmatter（name / description）+ 正文
+  references/     # 可选：参考资料
+  scripts/        # 可选：脚本（安装时不执行）
+```
+
+安全说明：
+
+- 安装只做校验与复制，不执行 Skill 中的任何脚本或命令。
+- Git 安装采用限时浅克隆，克隆后校验、临时目录原子切换。
+- 来源与 commit 记录在已安装目录的 `.kraken-source.json`，便于追踪。
+- 同名 Skill 默认拒绝覆盖，需先卸载再安装。
 
 ### 流式输出
 
@@ -112,7 +159,7 @@ kraken models
 正文只写 stdout，用量与诊断信息只写 stderr，因此可直接管道传给下游：
 
 ```bash
-kraken ask --stream "写一个 shell 函数" > out.txt
+krai ask --stream "写一个 shell 函数" > out.txt
 ```
 
 支持的接入方式：
@@ -140,9 +187,10 @@ OpenAI 兼容端点返回小写 `stop`，判断时忽略大小写。
 
 | 码 | 含义 |
 |---|---|
-| 0 | 成功 |
-| 1 | 运行失败（网络错误、上游报错、请求被取消） |
+| 0 | 成功；`audit` 中表示未发现阻塞问题（不代表审计完全通过） |
+| 1 | 运行失败（网络错误、上游报错、请求被取消）；`audit` 中表示存在 missing/conflict 阻塞发现 |
 | 2 | 用法或配置错误（参数、配置文件、模型名、缺少密钥） |
+| 3 | `audit` 执行失败（模型调用失败、输出解析失败、审计执行失败） |
 
 区分 1 与 2 是为了让脚本能判断「该重试还是该改参数」。
 
@@ -150,7 +198,7 @@ OpenAI 兼容端点返回小写 `stop`，判断时忽略大小写。
 
 ```bash
 make check     # 格式检查 + 静态检查 + 全部测试（提交前基线）
-make build     # 编译到 ./kraken，打印完整构建链路
+make build     # 编译到 ./krai，打印完整构建链路
 make test      # 仅运行测试
 make fmt       # 格式化代码
 make help      # 查看全部目标与可选变量
@@ -178,10 +226,10 @@ make build GOOS=linux GOARCH=amd64
 
 | 命令 | 产物 |
 |---|---|
-| `make build` | `kraken` |
-| `make armlinux` | `kraken-linux-arm64` |
-| `make armlinux32` | `kraken-linux-arm` |
-| `make build GOOS=linux GOARCH=amd64` | `kraken-linux-amd64` |
+| `make build` | `krai` |
+| `make armlinux` | `krai-linux-arm64` |
+| `make armlinux32` | `krai-linux-arm` |
+| `make build GOOS=linux GOARCH=amd64` | `krai-linux-amd64` |
 
 交叉编译默认 `CGO_ENABLED=0`，产物为静态链接，可直接拷贝到目标设备运行，
 不依赖目标机的 glibc 版本。本项目依赖均为纯 Go，不受影响。
