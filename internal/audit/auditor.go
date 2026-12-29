@@ -18,8 +18,10 @@ const (
 	// 独立于需求文件限制，避免大量引用文件造成上下文膨胀。
 	DefaultMaxSkillBytes = 1024 * 1024
 	// DefaultMaxTokens 是审计报告默认最大输出 token 数。
-	// 独立于聊天默认值，因为结构化审计报告需要更大的输出空间。
-	DefaultMaxTokens = 8192
+	// 独立于聊天默认值，因为结构化审计报告需要更大的输出空间；
+	// 深度思考模型（如 kimi-k3 系列）的 reasoning 与正文共享该预算，
+	// reasoning 波动会挤占正文空间，因此需要比聊天更大的余量。
+	DefaultMaxTokens = 16384
 )
 
 // Options 是 LLMAuditor 的可配置项，零值会回退到默认值。
@@ -87,6 +89,11 @@ func (a *LLMAuditor) Audit(ctx context.Context, input AuditContext) (*AuditRepor
 	if err != nil {
 		return nil, fmt.Errorf("audit: model call: %w", err)
 	}
+	// 输出因达到长度上限而被截断时 JSON 必然不完整，提前给出明确错误，
+	// 而不是让 parseReport 抛出含糊的 "unexpected end of JSON input"。
+	if outputTruncated(resp.FinishReason) {
+		return nil, fmt.Errorf("audit: model output truncated (finish_reason=%s)", resp.FinishReason)
+	}
 
 	rep, err := parseReport(resp.Text)
 	if err != nil {
@@ -120,11 +127,28 @@ func (a *LLMAuditor) checkInputSize(input AuditContext) error {
 // 再做严格 JSON 反序列化，任何解析失败都视为审计执行失败。
 func parseReport(text string) (*AuditReport, error) {
 	text = extractJSON(text)
+	if text == "" {
+		return nil, fmt.Errorf("audit: parse report: empty model output")
+	}
 	var rep AuditReport
 	if err := json.Unmarshal([]byte(text), &rep); err != nil {
-		return nil, fmt.Errorf("audit: parse report: %w", err)
+		return nil, fmt.Errorf("audit: parse report: %w (%d chars)", err, len(text))
 	}
 	return &rep, nil
+}
+
+// outputTruncated 判断结束原因是否表示输出因达到长度上限而被截断。
+// 空值视为上游未提供、不做判断；length / max_tokens 是常见的截断标记，
+// 此时模型在写完 JSON 前就被切断，产出必然不完整。
+func outputTruncated(finish string) bool {
+	if finish == "" {
+		return false
+	}
+	switch strings.ToLower(finish) {
+	case "length", "max_tokens":
+		return true
+	}
+	return false
 }
 
 // extractJSON 去掉模型可能包裹的 ```json ... ``` 代码块与首尾空白。

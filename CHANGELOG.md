@@ -44,6 +44,11 @@
   修复标量简写（`temperature: unsupported`）无法解析的问题
 - OpenAI `MarshalJSON` 平铺条件由 `!exists` 修正为 `exists`，
   修复 Params 无法平铺、反而覆盖固定字段的问题
+- 审计默认输出上限由 8192 提升至 16384：深度思考模型（如 kimi-k3 系列）
+  的 reasoning 与正文共享 token 预算，原上限被思考过程耗尽后报告被截断，
+  导致 `parse report: unexpected end of JSON input`
+- 审计新增截断结束原因检测：`finish_reason` 为 length/max_tokens 时
+  直接返回明确的 `model output truncated` 错误，而非含糊的 JSON 解析失败
 
 ## [0.4.0]
 

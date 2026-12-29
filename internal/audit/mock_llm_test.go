@@ -135,6 +135,45 @@ func TestAuditInvalidJSON(t *testing.T) {
 	}
 }
 
+// TestAuditTruncatedOutput 验证模型输出因达到长度上限被截断时，
+// 返回明确的截断错误，而不是含糊的 JSON 解析失败信息。
+func TestAuditTruncatedOutput(t *testing.T) {
+	m := &mockProvider{resp: &provider.Response{
+		Text:         `{"skill_name":"demo","summary":`,
+		FinishReason: "length",
+	}}
+	a := NewLLMAuditor(m, Options{})
+
+	_, err := a.Audit(context.Background(), testContext())
+	if err == nil {
+		t.Fatal("expected truncated output error")
+	}
+	if !strings.Contains(err.Error(), "truncated") {
+		t.Errorf("error = %q, want truncation mention", err)
+	}
+}
+
+// TestOutputTruncated 覆盖截断结束原因的判定边界。
+func TestOutputTruncated(t *testing.T) {
+	cases := []struct {
+		finish string
+		want   bool
+	}{
+		{"", false},
+		{"stop", false},
+		{"STOP", false},
+		{"length", true},
+		{"LENGTH", true},
+		{"max_tokens", true},
+		{"tool_calls", false},
+	}
+	for _, c := range cases {
+		if got := outputTruncated(c.finish); got != c.want {
+			t.Errorf("outputTruncated(%q) = %v, want %v", c.finish, got, c.want)
+		}
+	}
+}
+
 func TestAuditModelError(t *testing.T) {
 	m := &mockProvider{err: errors.New("upstream down")}
 	a := NewLLMAuditor(m, Options{})

@@ -12,7 +12,7 @@
 | 分支 | `dev/v0.5` |
 | 工作区 | 含未提交改动（audit 包、skill 包、CLI cobra 改造、二进制改名 krai） |
 | 格式 / 静态检查 | `make check`（fmt-check → vet → test）全绿 |
-| 测试 | 8 个包全部通过，共 184 个测试函数 |
+| 测试 | 8 个包全部通过，共 186 个测试函数 |
 | 依赖 | `cobra`、`readline`、`jsonschema/v6`、`yaml.v3`（+ 传递依赖） |
 | 工具链 | mise 固定 Go 1.27.1（`mise.toml`） |
 | 生产代码规模 | 约 4632 行（不含测试） |
@@ -39,7 +39,7 @@
 | 包 | 测试数 | 说明 |
 |---|---|---|
 | `internal/cli` | 42 | 子命令、退出码、stdout/stderr 分流、流式输出、观测行、截断提示、version、能力校验、skill audit CLI |
-| `internal/audit` | 26 | Mock LLM、JSON 结构校验、审计结果校验 |
+| `internal/audit` | 28 | Mock LLM、JSON 结构校验、审计结果校验、截断检测 |
 | `internal/skill` | 41 | 安装、inspect、路径安全、Git 来源、load 安全读取 |
 | `internal/config` | 19 | 加载、校验、密钥解析、敏感字段、Model Registry 字段 |
 | `internal/model` | 9 | 模型解析、别名/API Model ID 分离、能力三态、参数取值校验 |
